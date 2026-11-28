@@ -110,8 +110,8 @@ class ClosedForm:
 
     def patch_banks(self,p:int,w:float,exclude:torch.Tensor=None):
         '''
-        the pyramid's patch banks for prompt p at weight w and the (K,) bank rows of their patch images; built
-        once and reused (e.g. across FID batches), except on a counterfactual bank (exclude)
+        the pyramid's patch banks for prompt p at weight w and the (K,) bank rows of their patch images; the
+        latest (p,w)'s are reused (e.g. across FID batches), except on a counterfactual bank (exclude)
         '''
         args=self.args
         if exclude is None and (p,w) in self._banks:
@@ -146,7 +146,8 @@ class ClosedForm:
               "patches_kept":sum(b["patches"].shape[0] for b in banks)/max(sum(b["n_total"] for b in banks),1)}
         if exclude is None:
             print(f"prompt {p} w={w}: patch banks {info}")
-            self._banks[(p,w)]=(banks,info,idx)
+            # only the latest: callers loop over one (p,w) at a time, and at 256px each set is ~0.5GB of GPU memory
+            self._banks={(p,w):(banks,info,idx)}
         return banks,info,idx
 
     def generate(self,p:int,w:float,n:int,exclude:torch.Tensor=None,attribution:bool=False,seed:int=None):

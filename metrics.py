@@ -60,12 +60,12 @@ class ReferenceMetrics:
         self.batch_size=batch_size
         self.pr_k=pr_k
         self.n_ref=reference_pixels.shape[0]
+        # only for its Inception network: FID itself is computed on the CPU from the kept features (compute)
         self.fid=FrechetInceptionDistance(feature=2048,reset_real_features=False).to(device)
         self.kid=KernelInceptionDistance(subset_size=min(kid_subset,self.n_ref),reset_real_features=False).to(device)
         real=[]
         for i in range(0,self.n_ref,batch_size):
             batch=to_uint8(reference_pixels[i:i+batch_size]).to(device)
-            self.fid.update(batch,real=True)
             self.kid.update(batch,real=True)
             real.append(self.features(batch))
         self.real_feats=torch.cat(real)
@@ -77,14 +77,12 @@ class ReferenceMetrics:
         return self.fid.inception(batch_uint8).reshape(batch_uint8.shape[0],-1).float()
 
     def reset(self):
-        self.fid.reset()
         self.kid.reset()
         self.fake_feats=[]
 
     def update(self,pixels:torch.Tensor):
         for i in range(0,pixels.shape[0],self.batch_size):
             batch=to_uint8(pixels[i:i+self.batch_size]).to(self.device)
-            self.fid.update(batch,real=False)
             self.kid.update(batch,real=False)
             self.fake_feats.append(self.features(batch))
 
@@ -92,11 +90,13 @@ class ReferenceMetrics:
         kid_mean,kid_std=self.kid.compute()
         fake=torch.cat(self.fake_feats)
         precision,recall=precision_recall(self.real_feats,fake,self.pr_k)
-        out={"fid":float(self.fid.compute()),"kid":float(kid_mean),"kid_std":float(kid_std),
+        # on the CPU: cuSOLVER can fail to initialize on a GPU the sampler has filled (torchmetrics' FID runs there)
+        real,fake=self.real_feats.cpu(),fake.cpu()
+        mu1,cov1,cov1_sqrt=reference_stats(real)
+        out={"fid":frechet_distance(mu1,cov1_sqrt,cov1,fake),"kid":float(kid_mean),"kid_std":float(kid_std),
              "precision":precision,"recall":recall}
         if n_boot>0:
-            # on the CPU: cuSOLVER can fail to initialize on a GPU the sampler has filled
-            out["fid_std"]=bootstrap_fid_std(self.real_feats.cpu(),fake.cpu(),n_boot,seed)
+            out["fid_std"]=bootstrap_fid_std(real,fake,n_boot,seed)
         return out
 
 
@@ -123,14 +123,19 @@ def frechet_distance(mu1,cov1_sqrt,cov1,feats2:torch.Tensor)->float:
     return float((mu1-mu2).pow(2).sum()+torch.trace(cov1)+A.pow(2).sum()/(n-1)-2*eig.sqrt().sum())
 
 
+def reference_stats(real:torch.Tensor):
+    # the reference Gaussian (mu, cov) and cov^(1/2), for frechet_distance
+    mu1,cov1=_gaussian(real)
+    vals,vecs=torch.linalg.eigh(cov1)
+    return mu1,cov1,vecs@torch.diag(vals.clamp_min(0).sqrt())@vecs.T
+
+
 def bootstrap_fid_std(real:torch.Tensor,fake:torch.Tensor,n_boot:int=20,seed:int=0)->float:
     '''
     std of FID over n_boot resamplings (with replacement) of the fake features, the reference statistics fixed:
     the sampling noise of one run's FID
     '''
-    mu1,cov1=_gaussian(real)
-    vals,vecs=torch.linalg.eigh(cov1)
-    cov1_sqrt=vecs@torch.diag(vals.clamp_min(0).sqrt())@vecs.T
+    mu1,cov1,cov1_sqrt=reference_stats(real)
     g=torch.Generator().manual_seed(seed)
     fids=[]
     for _ in range(n_boot):
