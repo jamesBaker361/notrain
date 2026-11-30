@@ -40,6 +40,8 @@ def ideal_denoise(z:torch.Tensor,X:torch.Tensor,t:float,log_prior:torch.Tensor=N
     '''
     B,N=z.shape[0],X.shape[0]
     zf=z.flatten(1)
+    # at most 2^27 elements per chunk of X (8192 rows of 256px pixels would be 6GB)
+    chunk=max(1,min(chunk,2**27//zf.shape[1]))
     prior=_prior_logits(log_prior,w,B,N,z.device)
     m=torch.full((B,),-math.inf,device=z.device,dtype=zf.dtype)
     s=torch.zeros(B,device=z.device,dtype=zf.dtype)
@@ -74,6 +76,8 @@ def ls_denoise(z:torch.Tensor,X:torch.Tensor,t:float,P:int,log_prior:torch.Tenso
     assert P%2==1,"patch size must be odd"
     B,C,H,W=z.shape
     N=X.shape[0]
+    # the (B,chunk,H,W) logits stay under 2^26 elements (shrinks the chunk at 256px)
+    chunk=max(1,min(chunk,2**26//(B*H*W)))
     prior=_prior_logits(log_prior,w,B,N,z.device)
     # streaming softmax: running max m, normalizer s, and weighted sum acc per (b,h,w)
     m=torch.full((B,H,W),-math.inf,device=z.device,dtype=z.dtype)

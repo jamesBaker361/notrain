@@ -156,7 +156,7 @@ Closed-form baselines and ablations:
 \subsection{Evaluation}
 \label{sec:eval}
 
-We sweep $w\in\{0,1,4\}$. For each $w$ we generate $2000$ samples split evenly across prompts, and report:
+We sweep $w\in\{0,1,4\}$ (for the pyramid on $256$px pixels, $w=1$ only, for cost). For each $w$ we generate $2000$ samples split evenly across prompts, and report:
 \begin{itemize}
   \item FID and KID (subset size $100$) against $2000$ held-out images, and against $2000$ training images; a much better score against training images than against held-out images indicates memorization. We report the bootstrap standard deviation of FID over resamplings of the samples. In latent spaces, the decoded held-out latents are the autoencoder's reconstructions, so we also score against the real held-out images, the only references comparable across spaces;
   \item a ceiling: $2000$ decoded training images, disjoint from the training references, scored like samples. In a latent space this is the autoencoder's reconstruction limit; in pixel space, the finite-sample floor;

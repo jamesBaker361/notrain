@@ -19,4 +19,6 @@ for name in selected_settings():
         run=f"{name}_{label}{cfg['sharp_suffix']}"
         if finished(f"outputs/{run}"):
             continue
-        print(sbatch(label,f"sample/{run}",f"sample.py --bank {cfg['bank']} --prompt_file {cfg['prompts']} --w 0 1 4 {metrics} {flags} {cfg['sharp_flags']} --output_dir outputs/{run}"))
+        # the guidance sweep, except where the patch levels are too slow for it (pyramid_ws)
+        ws=cfg.get("pyramid_ws","0 1 4") if label in pyramid_variants else "0 1 4"
+        print(sbatch(label,f"sample/{run}",f"sample.py --bank {cfg['bank']} --prompt_file {cfg['prompts']} --w {ws} {metrics} {flags} {cfg['sharp_flags']} --output_dir outputs/{run}"))

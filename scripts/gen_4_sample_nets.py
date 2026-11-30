@@ -10,4 +10,6 @@ for name in selected_settings():
         run=f"{name}_net_{kind}{cfg['sharp_suffix']}"
         if finished(f"outputs/{run}"):
             continue
-        print(sbatch(f"net_{kind}",f"sample/{run}",f"sample.py --bank {cfg['bank']} --prompt_file {cfg['prompts']} --method net --model {spec} --steps 50 --w {ws} {metrics} {cfg['sharp_flags']} --output_dir outputs/{run}"))
+        # nets that trained on the bigger GPUs sample there too (the FLUX.2 VAE and its UNet don't fit 10.5GB together)
+        print(sbatch(f"net_{kind}",f"sample/{run}",f"sample.py --bank {cfg['bank']} --prompt_file {cfg['prompts']} --method net --model {spec} --steps 50 --w {ws} {metrics} {cfg['sharp_flags']} --output_dir outputs/{run}",
+                     script=cfg.get("train_script","runpygpu_chip.sh")))
