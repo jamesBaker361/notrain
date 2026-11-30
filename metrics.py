@@ -87,7 +87,10 @@ class ReferenceMetrics:
             self.fake_feats.append(self.features(batch))
 
     def compute(self,n_boot:int=20,seed:int=0)->dict:
-        kid_mean,kid_std=self.kid.compute()
+        # KID draws its subsets from the global RNG: seeded, so the same samples always get the same KID
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(seed)
+            kid_mean,kid_std=self.kid.compute()
         fake=torch.cat(self.fake_feats)
         precision,recall=precision_recall(self.real_feats,fake,self.pr_k)
         # on the CPU: cuSOLVER can fail to initialize on a GPU the sampler has filled (torchmetrics' FID runs there)

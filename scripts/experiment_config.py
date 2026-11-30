@@ -56,9 +56,6 @@ SETTINGS={
         # the ls machine over 1000 256px images per step is too slow to sample 2000 images for FID
         "ls":False,
         "pyramid":"--coarse_size 16 --patch_size 7 --patch_images 10",
-        # ~75s per pyramid sample at 256px: 2000 FID samples at each of w=0,1,4 is ~125h, past the 3-day limit
-        # (and sample.py doesn't resume), so the pyramid variants run at w=1 only (~43h)
-        "pyramid_ws":"1",
     },
     "celebahq_ldm":{
         "embed":f"{CELEBAHQ} --space vq --vae CompVis/ldm-celebahq-256 --resolution 256",

@@ -19,6 +19,7 @@ in latent spaces, the finite-sample floor in pixel space)
 '''
 import os
 import re
+import shutil
 import argparse
 import time
 import json
@@ -44,6 +45,7 @@ parser.add_argument("--fid_samples",type=int,default=0,help="if > 0, generate th
 parser.add_argument("--fid_ref_size",type=int,default=2000,help="reference images for FID/KID: held-out (X_test) and a random training subset")
 parser.add_argument("--kid_subset",type=int,default=100,help="KID subset size (capped at --fid_samples)")
 parser.add_argument("--fid_batch",type=int,default=64,help="samples generated per call during the FID pass")
+parser.add_argument("--restart",action="store_true",help="ignore the saved progress in <output_dir>/progress and start over")
 parser.add_argument("--pr_k",type=int,default=3,help="k for the k-NN precision/recall balls")
 parser.add_argument("--dino_model",type=str,default="facebook/dinov2-small",help="copy detection in this feature space during the FID pass ('' disables); training features are cached next to the bank")
 parser.add_argument("--dino_copy_threshold",type=float,default=0.95,help="DINO cosine similarity to the nearest training image above which a sample counts as a copy")
@@ -114,14 +116,17 @@ def main(args):
     # best CLIP match per prompt, for the retrieved image shown in each row
     top_idx={p:torch.topk(log_priors[p],1).indices for p in range(len(prompts))}
 
-    def generate(p:int,w:float,n:int):
+    def generate(p:int,w:float,n:int,seed:int=None):
         '''
-        n samples for prompt p at weight w; returns (samples, prior_mass or None, extra metrics)
+        n samples for prompt p at weight w; returns (samples, prior_mass or None, extra metrics); seed restarts
+        the noise, so a resumed run draws the same samples it would have
         '''
         if args.method=="net":
+            if seed is not None:
+                generator.manual_seed(seed)
             z0=torch.randn((n,*shape),generator=generator,device=device)
             return net.sample(z0,args.steps,net.t_min,prompts[p],w).flatten(1),None,{}
-        return sampler.generate(p,w,n)[:3]
+        return sampler.generate(p,w,n,seed=seed)[:3]
 
     def nearest_train(out:torch.Tensor)->torch.Tensor:
         # distance to the closest training point, relative to the typical pairwise distance; streams the bank
@@ -133,12 +138,37 @@ def main(args):
             best=torch.minimum(best,torch.cdist(out.float(),Xc).min(-1).values)
         return best/scale
 
-    results=[]
-    ceiling=None
+    # progress survives the job (the 3-day limit, preemption): each prompt's grid and metrics, the ceiling, and every
+    # FID batch's samples; a rerun with the same arguments picks up from there, and the folder goes once metrics.json is written
+    progress_dir=os.path.join(args.output_dir,"progress")
+    state_path=os.path.join(progress_dir,"state.json")
+    run_args=json.loads(json.dumps(vars(args)))
+    state={"args":run_args,"results":[],"grids_done":[],"ceiling_done":False,"ceiling":None}
+    if args.restart and os.path.isdir(progress_dir):
+        shutil.rmtree(progress_dir)
+    if os.path.exists(state_path):
+        with open(state_path) as f:
+            saved=json.load(f)
+        assert {k:v for k,v in saved["args"].items() if k!="restart"}=={k:v for k,v in run_args.items() if k!="restart"},\
+            f"{progress_dir} is from a run with other arguments: rerun with --restart to discard it"
+        state=saved
+        print(f"resuming from {progress_dir}: prompts done {state['grids_done']}, ceiling done {state['ceiling_done']}, "
+              f"FID w done {[r['w'] for r in state['results'] if r['prompt']=='__all__']}")
+    os.makedirs(progress_dir,exist_ok=True)
+
+    def save_state():
+        with open(state_path+".tmp","w") as f:
+            json.dump(state,f)
+        os.replace(state_path+".tmp",state_path)
+
+    results=state["results"]
     for p,prompt in enumerate(prompts):
         name=re.sub(r"[^A-Za-z0-9]+","_",prompt).strip("_")[:60]
+        if p in state["grids_done"]:
+            continue
         retrieved=to_pil(bank_to_pixels(bank,X[top_idx[p][:1].to(X.device)],vae))[0]
         rows=[]
+        prompt_results=[]
         for w in args.w:
             start=time.time()
             out,prior_mass,info=generate(p,w,args.n_per_prompt)
@@ -169,7 +199,7 @@ def main(args):
                 **info
             }
             print(metrics)
-            results.append(metrics)
+            prompt_results.append(metrics)
             row=concat_images_horizontally([retrieved]+images)
             if args.unsharp_amount>0:
                 # before (top) and after (bottom) sharpening
@@ -180,6 +210,9 @@ def main(args):
                 wandb.log({f"{name}/w={w}":wandb.Image(row),**{f"{name}/{k}":v for k,v in metrics.items() if k!="prompt" and not isinstance(v,list)}})
         grid=concat_images_vertically(rows)
         grid.save(os.path.join(args.output_dir,f"{p}_{name}.png"))
+        results.extend(prompt_results)
+        state["grids_done"].append(p)
+        save_state()
 
     if args.fid_samples>0:
         # FID/KID over fid_samples samples per w, split evenly across prompts, against held-out images
@@ -203,7 +236,9 @@ def main(args):
         # samples; a perfect sampler of the bank's distribution gets about this
         rest=torch.randperm(X.shape[0],generator=ref_gen)
         rest=rest[~torch.isin(rest,ref_idx)][:args.fid_samples]
-        if rest.numel()<kid_subset:
+        if state["ceiling_done"]:
+            pass
+        elif rest.numel()<kid_subset:
             print(f"warning: only {rest.numel()} training images outside the references, no FID ceiling")
         else:
             ceiling={"n":rest.numel()}
@@ -215,29 +250,49 @@ def main(args):
             print("ceiling (decoded training images)",ceiling)
             if not args.no_wandb:
                 wandb.log({f"ceiling/{k}":v for k,v in ceiling.items()})
+            state["ceiling"]=ceiling
+        state["ceiling_done"]=True
+        save_state()
         dino=None
         if args.dino_model:
             dino=DinoCopy(args.dino_model,device)
             cache_path=args.bank+"."+args.dino_model.replace("/","_")+".pt"
             dino.set_train(lambda i,j:bank_to_pixels(bank,X[i:j],vae),X.shape[0],cache_path)
         per_prompt=[args.fid_samples//len(prompts)+(1 if p<args.fid_samples%len(prompts) else 0) for p in range(len(prompts))]
-        for w in args.w:
+        for wi,w in enumerate(args.w):
+            if any(r["prompt"]=="__all__" and r["w"]==w for r in results):
+                continue
             for m in ref_metrics.values():
                 m.reset()
             nearest=[]
             all_pixels=[]
             prompt_ids=[]
-            start=time.time()
+            generate_seconds=0.0
             for p,n_p in enumerate(per_prompt):
                 for i in range(0,n_p,args.fid_batch):
-                    out,_,_=generate(p,w,min(args.fid_batch,n_p-i))
+                    # each batch's samples are saved as they're made (in the bank's dtype), and loaded on a rerun
+                    path=os.path.join(progress_dir,f"fid_w{wi}_p{p}_{i}.pt")
+                    if os.path.exists(path):
+                        saved=torch.load(path)
+                    else:
+                        start=time.time()
+                        out,_,_=generate(p,w,min(args.fid_batch,n_p-i),seed=args.seed+1_000_000*(wi+1)+1000*p+i//args.fid_batch)
+                        if device=="cuda":
+                            torch.cuda.synchronize()
+                        # float16 like a 256px pixel bank (2000 samples are 0.8GB per w), else float32
+                        store=torch.float16 if X.dtype==torch.float16 else torch.float32
+                        saved={"out":out.to(store).cpu(),"seconds":time.time()-start}
+                        torch.save(saved,path+".tmp")
+                        os.replace(path+".tmp",path)
+                    # the saved copy either way, so a resumed run scores exactly what an uninterrupted one would
+                    out=saved["out"].to(device).float()
+                    generate_seconds+=saved["seconds"]
                     nearest.append(nearest_train(out))
                     pixels=bank_to_pixels(bank,out,vae).to(device)
                     for m in ref_metrics.values():
                         m.update(pixels)
                     all_pixels.append(pixels.cpu())
                     prompt_ids.append(torch.full((out.shape[0],),p))
-            generate_seconds=time.time()-start
             nearest=torch.cat(nearest)
             all_pixels=torch.cat(all_pixels)
             prompt_ids=torch.cat(prompt_ids)
@@ -263,11 +318,13 @@ def main(args):
                     metrics[f"{name_}_{k}"]=v
             print(metrics)
             results.append(metrics)
+            save_state()
             if not args.no_wandb:
                 wandb.log({f"fid/w={w}/{k}":v for k,v in metrics.items() if k not in ["prompt","w"]})
 
     with open(os.path.join(args.output_dir,"metrics.json"),"w") as f:
-        json.dump({"args":vars(args),"prompts":prompts,"results":results,"ceiling":ceiling},f,indent=4)
+        json.dump({"args":vars(args),"prompts":prompts,"results":results,"ceiling":state["ceiling"]},f,indent=4)
+    shutil.rmtree(progress_dir)
     print(f"saved grids and metrics to {args.output_dir}")
     if not args.no_wandb:
         wandb.finish()

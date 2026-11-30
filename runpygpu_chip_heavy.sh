@@ -3,6 +3,8 @@
 #SBATCH --partition=gpu        # Partition (job queue)
 
 #SBATCH --requeue                 # Return job to the queue if preempted
+#SBATCH --signal=B:USR1@900        # 15 min before the time limit: requeue (below); the scripts resume from their saves
+#SBATCH --open-mode=append         # a requeued job adds to its .out/.err instead of truncating them
 
 #SBATCH --nodes=1                 # Number of nodes you require
 
@@ -66,7 +68,11 @@ echo "Allocated GPUs:"
 nvidia-smi
 echo "version"
 nvcc --version
-srun python "$@"
+# at the time limit --requeue doesn't apply (only preemption): requeue ourselves on the warning signal; sample.py and
+# finetune.py pick up from their saves (other scripts start over)
+trap 'echo "time limit near: requeueing $SLURM_JOB_ID"; scontrol requeue $SLURM_JOB_ID' USR1
+srun python "$@" &
+wait $!
 echo "Running on: $(hostname)"
 echo "Allocated GPUs:"
 nvidia-smi
