@@ -110,7 +110,7 @@ Each stage has a numbered script in `scripts/` that prints its cluster jobs (`py
 4. `gen_4_sample_nets.py`: the trained nets.
 5. `gen_5_agreement.py`: the agreement with the scratch net.
 6. `gen_6_attribution.py`: exact attribution and leave-k-out counterfactuals (`attribution.py`). It only needs stage 1.
-7. `gen_7_summarize.py`: `summarize.py` over each setting's finished runs. This one runs locally, not through sbatch.
+7. `gen_7_summarize.py`: `summarize.py` over each setting's finished runs, one CPU job per setting (`runpycpu_chip.sh`).
 
 The settings live in `scripts/experiment_config.py`. There are four CelebA-HQ settings:
 

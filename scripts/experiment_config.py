@@ -23,7 +23,6 @@
 # all four share one file of CLIP token embeddings (clip_tokens.py): CLIP sees the original images whatever the space
 # trained nets per setting: the checkpoint as-is (unconditional), the checkpoint + cross-attention fine-tuned on
 # captions ("ft"), and the same architecture + cross-attention trained from scratch on our bank ("scratch")
-# make the log dirs first: mkdir -p slurm_chip/embed slurm_chip/caption slurm_chip/tokens slurm_chip/train slurm_chip/sample slurm_chip/agreement slurm_chip/attribution
 # FID/KID need torch-fidelity in the cluster env: pip install torch-fidelity
 # SHARPEN=1 python scripts/gen_3_sample_closed.py (or gen_4_sample_nets.py): the sample runs again into
 # outputs/<run>_sharp with before/after-unsharp-mask grids (radius 1 px up to 64px output, 2 px above); metrics are
@@ -123,7 +122,8 @@ def has_captions(bank:str):
 
 
 def sbatch(job:str,log:str,cmd:str,script:str="runpygpu_chip.sh")->str:
-    return f"sbatch -J {job} --err=slurm_chip/{log}.err --out=slurm_chip/{log}.out {script} {cmd}"
+    # slurm doesn't create the log dir, and a job without one fails with no log at all
+    return f"mkdir -p slurm_chip/{os.path.dirname(log)} && sbatch -J {job} --err=slurm_chip/{log}.err --out=slurm_chip/{log}.out {script} {cmd}"
 
 
 def selected_settings()->list:
