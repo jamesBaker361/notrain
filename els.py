@@ -15,6 +15,7 @@ patches are zero-padded at the borders, like a conv net with zero padding.
 X: (N,C,H,W) training latents, z: (B,C,H,W), log_prior: (N,) or (B,N) over training images.
 '''
 import math
+import numpy as np
 import torch
 import torch.nn.functional as F
 
@@ -174,19 +175,56 @@ def machine_sample(kind:str,z0:torch.Tensor,X:torch.Tensor,patch_schedule,steps:
     return z
 
 
-# Kamb & Ganguli patch sizes fitted to a CelebA-HQ 64x64 DDPM over 10 steps (Lukoianov et al. Appendix C.4), as fractions of the side
+def _linear_schedule_t(ks:list)->list:
+    # this repo's t (z_t = t x + (1-t) eps, up to scale) at DDPM timesteps ks of the linear beta schedule 1e-4..0.02
+    abar=torch.cumprod(1-torch.linspace(1e-4,0.02,1000,dtype=torch.float64),0)[ks]
+    return (abar.sqrt()/(abar.sqrt()+(1-abar).sqrt())).tolist()
+
+
+# Kamb & Ganguli patch sizes fitted to a CelebA-HQ 64x64 DDPM, one per step of 10-step DDIM (Lukoianov et al. Appendix
+# C.4), as fractions of the side, and the noise levels they were fitted at: DDIM timesteps 900, 800, ..., 0 of the linear
+# schedule (most of those steps are at small t: timestep 500 is t=0.23)
 CELEBA_PATCH_FRACS=[64/64,64/64,45/64,25/64,17/64,17/64,9/64,7/64,5/64,3/64]
+CELEBA_PATCH_T=_linear_schedule_t(list(range(900,-1,-100)))
 
 
-def patch_schedule_from_fracs(fracs:list,side:int,t_min:float=1e-3):
+def _odd(size:float)->int:
+    P=max(1,int(round(size)))
+    return P if P%2==1 else P+1
+
+
+def patch_schedule_from_fracs(fracs:list,side:int,ts:list=None):
     '''
-    t -> odd patch size: fracs (noise to data) are spread evenly over [t_min, 1) and scaled by the image side
+    t -> odd patch size: fracs[i] (a fraction of the side) was fitted at noise level ts[i] (default: the DDIM steps of
+    CELEBA_PATCH_FRACS), and each t uses the size fitted at the nearest noise level in log-SNR
     '''
-    sizes=[]
-    for f in fracs:
-        P=max(1,int(round(f*side)))
-        sizes.append(P if P%2==1 else P+1)
+    ts=CELEBA_PATCH_T if ts is None else ts
+    assert len(ts)==len(fracs),f"{len(fracs)} patch sizes for {len(ts)} noise levels"
+    sizes=[_odd(f*side) for f in fracs]
+    logit=lambda t:math.log(min(max(t,1e-6),1-1e-6)/(1-min(max(t,1e-6),1-1e-6)))
+    levels=[logit(t) for t in ts]
     def schedule(t:float)->int:
-        u=(t-t_min)/(1-t_min)
-        return sizes[min(int(u*len(sizes)),len(sizes)-1)]
+        l=logit(t)
+        return sizes[min(range(len(sizes)),key=lambda i:abs(levels[i]-l))]
     return schedule
+
+
+@torch.no_grad()
+def calibrate_patch_schedule(x0_fn,z0:torch.Tensor,X:torch.Tensor,ts:list,candidates:list,batch:int=16,**kwargs):
+    '''
+    Kamb & Ganguli's one time-dependent hyperparameter, fitted to a network: at each step t of the grid ts (ending at 1),
+    the patch size whose local score posterior mean best matches the network's x0 prediction x0_fn(z, t) (median
+    per-sample r^2), on the network's own trajectory from z0 (B,C,H,W)
+    returns (sizes per step, r2 table: per step, the median r^2 of each candidate)
+    '''
+    z=z0
+    sizes,table=[],[]
+    for t,t_next in zip(ts[:-1],ts[1:]):
+        x0=torch.cat([x0_fn(z[i:i+batch],t) for i in range(0,z.shape[0],batch)])
+        scores=[float(torch.cat([r2(ls_denoise(z[i:i+batch],X,t,P,**kwargs),x0[i:i+batch]) for i in range(0,z.shape[0],batch)]).median())
+                for P in candidates]
+        sizes.append(candidates[int(np.argmax(scores))])
+        table.append(scores)
+        print(f"\t calibration t={t:.3f}: patch {sizes[-1]} (median r2 {max(scores):.3f})")
+        z=z+(t_next-t)*(x0-z)/(1-t)
+    return sizes,table

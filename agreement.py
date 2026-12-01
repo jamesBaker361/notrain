@@ -8,7 +8,13 @@ trained networks: 'pretrained:<repo>' (as-is), finetune.py prefixes, or --uncond
 methods, all over the whole training set:
     ideal     exact optimal denoiser (memorizes)
     cfdm      smoothed closed-form diffusion (--sigma, --M); needs the bank on the GPU
-    ls        Kamb & Ganguli local score machine with the patch schedule --ls_patch_fracs
+    ls        Kamb & Ganguli local score machine, its patch size at each step calibrated to the target network as they
+              do: on --ls_cal_n other noise draws, along the target's own trajectory, the size whose posterior mean best
+              matches the target's x0 prediction (median r^2)
+    ls_lkl    the same machine with the patch sizes Lukoianov et al. fitted to their attention-free CelebA-64 DDPM
+              (--ls_patch_fracs), at the noise levels they were fitted at
+r^2 is reported as mean, std and median over samples (Kamb & Ganguli report the median; a few low-contrast targets
+make the per-sample r^2 very negative and dominate the mean), and every per-sample value is in agreement.json
 usage: sbatch runpygpu_chip.sh agreement.py --bank banks/cifar10_pix32.pt --model weights/cifar10_scratch/ema --other_models pretrained:google/ddpm-cifar10-32 --output_dir outputs/agreement_cifar10
 '''
 import os
@@ -22,19 +28,22 @@ from experiment_helpers.image_helpers import concat_images_horizontally,concat_i
 from bank import bank_to_pixels,to_pil,load_bank_vae,load_clip,encode_texts_clip_tokens
 from pretrained import TrainedNet
 from cfdm import sample,median_distance
-from els import machine_sample,r2,patch_schedule_from_fracs,CELEBA_PATCH_FRACS
+from els import machine_sample,r2,patch_schedule_from_fracs,calibrate_patch_schedule,CELEBA_PATCH_FRACS
 
 parser=argparse.ArgumentParser()
 parser.add_argument("--bank",type=str,default="banks/cifar10_pix32.pt")
 parser.add_argument("--model",type=str,required=True,help="target trained network")
 parser.add_argument("--other_models",type=str,nargs="*",default=[],help="other trained networks, compared to the target like the analytical methods")
-parser.add_argument("--methods",type=str,nargs="+",default=["ideal","cfdm","ls"],choices=["ideal","cfdm","ls"])
+parser.add_argument("--methods",type=str,nargs="+",default=["ideal","cfdm","ls","ls_lkl"],choices=["ideal","cfdm","ls","ls_lkl"])
 parser.add_argument("--n",type=int,default=64,help="samples (shared noise draws)")
 parser.add_argument("--batch",type=int,default=16)
 parser.add_argument("--steps",type=int,default=10)
 parser.add_argument("--sigma",type=float,default=0.25,help="cfdm smoothing, as a fraction of the median pairwise distance")
 parser.add_argument("--M",type=int,default=4)
-parser.add_argument("--ls_patch_fracs",type=float,nargs="+",default=None)
+parser.add_argument("--ls_patch_fracs",type=float,nargs="+",default=None,help="ls_lkl: 10 patch sizes as fractions of the side (default: Lukoianov et al.'s CelebA-64 fit)")
+parser.add_argument("--ls_cal_n",type=int,default=8,help="ls: noise draws (not among the --n evaluated) the patch sizes are calibrated on")
+parser.add_argument("--ls_candidates",type=float,nargs="+",default=[1.0,0.75,0.55,0.4,0.3,0.22,0.16,0.12,0.09,0.06,0.04,0.0],
+                    help="ls: candidate patch sizes as fractions of the side (rounded up to odd; 0 = 1 pixel)")
 parser.add_argument("--ls_chunk",type=int,default=1024,help="training images per chunk in the ls machine (memory)")
 parser.add_argument("--bank_device",type=str,default="auto",choices=["auto","cpu","cuda"],help="auto keeps banks over 4GB in CPU memory (ideal and ls stream it)")
 parser.add_argument("--n_show",type=int,default=8,help="samples shown in the comparison grid")
@@ -77,7 +86,16 @@ def main(args):
 
     generator=torch.Generator(device=device).manual_seed(args.seed)
     sigma=args.sigma*median_distance(X,generator=torch.Generator(device=X.device).manual_seed(args.seed))
-    ls_schedule=patch_schedule_from_fracs(args.ls_patch_fracs or CELEBA_PATCH_FRACS,shape[-1],t_min)
+    lkl_schedule=patch_schedule_from_fracs(args.ls_patch_fracs or CELEBA_PATCH_FRACS,shape[-1])
+    ls_schedule,calibration=None,None
+    if "ls" in methods:
+        ts=torch.linspace(t_min,1.0,args.steps+1).tolist()
+        candidates=sorted({max(1,int(round(f*shape[-1])))|1 for f in args.ls_candidates},reverse=True)
+        z_cal=torch.randn((args.ls_cal_n,*shape),generator=torch.Generator().manual_seed(args.seed+1)).to(device)
+        print(f"calibrating ls patch sizes {candidates} to the target on {args.ls_cal_n} noise draws")
+        sizes,table=calibrate_patch_schedule(nets["target"].x0,z_cal,Xr,ts,candidates,args.batch,chunk=args.ls_chunk)
+        ls_schedule=patch_schedule_from_fracs([P/shape[-1] for P in sizes],shape[-1],ts[:-1])
+        calibration={"t":ts[:-1],"sizes":sizes,"candidates":candidates,"median_r2":table}
 
     def run(method:str,z0:torch.Tensor)->torch.Tensor:
         B=z0.shape[0]
@@ -87,6 +105,8 @@ def main(args):
             return machine_sample("ideal",z0,Xr,None,args.steps,t_min=t_min)
         if method=="ls":
             return machine_sample("ls",z0,Xr,ls_schedule,args.steps,t_min=t_min,chunk=args.ls_chunk)
+        if method=="ls_lkl":
+            return machine_sample("ls",z0,Xr,lkl_schedule,args.steps,t_min=t_min,chunk=args.ls_chunk)
         return sample(B,X,None,w=0,sigma=sigma,M=args.M,steps=args.steps,start_t=t_min,generator=generator,z0=z0.flatten(1)).reshape(z0.shape)
 
     names=list(nets)+methods
@@ -112,16 +132,18 @@ def main(args):
             continue
         r=r2(outputs[m],target)
         mse=(outputs[m]-target).flatten(1).pow(2).mean(-1)
-        results[m]={"r2_mean":float(r.mean()),"r2_std":float(r.std()),"mse_mean":float(mse.mean()),"mse_std":float(mse.std()),
-                    "seconds_per_sample":seconds[m]/args.n}
-    lines=[f"target: {args.model}","","| method | r2 vs target | MSE vs target | seconds/sample |","|---|---|---|---|"]
+        results[m]={"r2_mean":float(r.mean()),"r2_std":float(r.std()),"r2_median":float(r.median()),"mse_mean":float(mse.mean()),
+                    "mse_std":float(mse.std()),"seconds_per_sample":seconds[m]/args.n,"r2_all":r.tolist()}
+    lines=[f"target: {args.model}","","| method | r2 median | r2 mean ± std | MSE vs target | seconds/sample |","|---|---|---|---|---|"]
     for m,v in results.items():
-        lines.append(f"| {m} | {v['r2_mean']:.3f} ± {v['r2_std']:.3f} | {v['mse_mean']:.4f} ± {v['mse_std']:.4f} | {v['seconds_per_sample']:.2f} |")
+        lines.append(f"| {m} | {v['r2_median']:.3f} | {v['r2_mean']:.3f} ± {v['r2_std']:.3f} | {v['mse_mean']:.4f} ± {v['mse_std']:.4f} | {v['seconds_per_sample']:.2f} |")
+    if calibration:
+        lines+=["",f"ls patch sizes calibrated to the target, per step (t): "+", ".join(f"{P} ({t:.2f})" for P,t in zip(calibration["sizes"],calibration["t"]))]
     print("\n".join(lines))
 
     os.makedirs(args.output_dir,exist_ok=True)
     with open(os.path.join(args.output_dir,"agreement.json"),"w") as f:
-        json.dump({"args":vars(args),"t_min":t_min,"results":results},f,indent=4)
+        json.dump({"args":vars(args),"t_min":t_min,"results":results,"ls_calibration":calibration},f,indent=4)
     with open(os.path.join(args.output_dir,"agreement.md"),"w") as f:
         f.write("\n".join(lines)+"\n")
     # one row per method (target first), same noise in each column

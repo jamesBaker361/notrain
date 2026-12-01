@@ -9,4 +9,4 @@ for name in selected_settings():
         continue
     nets=cfg["nets"]
     others=" ".join(v for k,v in nets.items() if k!="scratch")
-    print(sbatch(f"agree_{name}",f"agreement/{name}",f"agreement.py --bank {cfg['bank']} --model {nets['scratch']} --other_models {others} --methods ideal cfdm ls --n 64 --output_dir outputs/agreement_{name}"))
+    print(sbatch(f"agree_{name}",f"agreement/{name}",f"agreement.py --bank {cfg['bank']} --model {nets['scratch']} --other_models {others} --methods ideal cfdm ls ls_lkl --n 64 --output_dir outputs/agreement_{name}"))

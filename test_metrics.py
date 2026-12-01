@@ -46,6 +46,26 @@ def test_patch_schedule():
     assert all(s%2==1 for s in sizes)
     # smaller images scale down
     assert patch_schedule_from_fracs(CELEBA_PATCH_FRACS,32)(0.999)==3
+    # each size applies at the noise level it was fitted at (DDIM timesteps 900..0 of the linear schedule), not
+    # spread evenly over t: timestep 600 (t=0.139) is 25 px, timestep 300 (t=0.446) is 9
+    from els import CELEBA_PATCH_T
+    assert [sched(t) for t in CELEBA_PATCH_T]==[65,65,45,25,17,17,9,7,5,3]
+    assert abs(CELEBA_PATCH_T[3]-0.139)<1e-3 and abs(CELEBA_PATCH_T[6]-0.446)<1e-3
+
+
+def test_calibration_recovers_the_patch_schedule():
+    # a "network" that is itself the local score machine with known patch sizes: calibration must find them
+    from els import calibrate_patch_schedule,ls_denoise
+    g=torch.Generator().manual_seed(0)
+    X=torch.rand(30,1,12,12,generator=g)*2-1
+    ts=torch.linspace(0.05,1.0,6).tolist()
+    true=[11,7,5,3,1]
+    sched=patch_schedule_from_fracs([P/12 for P in true],12,ts[:-1])
+    net=lambda z,t:ls_denoise(z,X,t,sched(t))
+    sizes,table=calibrate_patch_schedule(net,torch.randn(6,1,12,12,generator=g),X,ts,[13,11,9,7,5,3,1],batch=4)
+    # at the noisiest step every patch size gives nearly the dataset mean, so only the rest is identifiable
+    assert sizes[1:]==true[1:],sizes
+    assert all(max(row)>0.999 for row in table[1:])
 
 
 def test_cfdm_z0_matches_internal_noise():

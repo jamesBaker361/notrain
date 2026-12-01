@@ -221,6 +221,18 @@ class TrainedNet:
             return False
 
     @torch.no_grad()
+    def x0(self,z:torch.Tensor,t:float)->torch.Tensor:
+        # the unconditional x0 prediction at one step (the empty caption for conditional nets), e.g. to calibrate against
+        assert self.kind=="diffusion","x0 predictions need a DiffusionNet"
+        if not self.conditional:
+            return self.model.x0(z,t)
+        if self._null is None:
+            self._null=self.clip_fn([""])
+        B=z.shape[0]
+        null_text,null_mask=self._null[0].expand(B,-1,-1),self._null[1].expand(B,-1)
+        return self.model.x0(z,t,null_text,null_mask,null_text,null_mask,1.0)
+
+    @torch.no_grad()
     def sample(self,z0:torch.Tensor,steps:int=10,t_min:float=1e-3,prompt:str=None,w:float=0.0)->torch.Tensor:
         if self.kind=="textunet":
             from textunet import net_sample

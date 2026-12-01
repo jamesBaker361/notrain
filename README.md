@@ -84,7 +84,7 @@ Per-prompt metrics also include `diversity` (pixel distance), `lpips_diversity` 
 **Baselines.**
 - `--method cfdm`: the whole-image CFDM.
 - Trained diffusion models (`pretrained.py`, `finetune.py`); see the next section.
-- `agreement.py`: Table 1 of Lukoianov et al. It runs `ideal`, `cfdm` and `ls` (Kamb & Ganguli's local score machine, with their CelebA-64 patch schedule) over the whole training set from the same noise as the trained network, and reports r² and MSE against it. Other trained networks (`--other_models`) give the ceiling.
+- `agreement.py`: Table 1 of Lukoianov et al. It runs `ideal`, `cfdm`, `ls` and `ls_lkl` over the whole training set from the same noise as the trained network, and reports r² (median, and mean ± std; every per-sample value is in `agreement.json`) and MSE against it. `ls` is Kamb & Ganguli's local score machine with its patch size at each step calibrated to the target network, as they do: on separate noise draws, along the target's own trajectory, it picks the size whose output best matches the target's x0 prediction. `ls_lkl` uses the sizes Lukoianov et al. fitted to their attention-free CelebA-64 DDPM, each applied at the noise level it was fitted at (10-step DDIM, timesteps 900…0 of the linear schedule). Other trained networks (`--other_models`) give the ceiling.
 
 ## Experiments: CelebA-HQ and trained baselines
 
