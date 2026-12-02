@@ -44,6 +44,8 @@ SETTINGS={
         "train":"--batch_size 64 --gradient_checkpointing --max_steps 100000",
         # the 256px checkpoint as-is doesn't apply to 64px inputs
         "nets":["ft","scratch"],
+        # plain pyramid sweep against the 7x7 default (pyramid_sweep)
+        "patch_sweep":[11,15],
     },
     "celebahq_pix256":{
         # 28000 x 196608 pixels: stored in float16 (11GB) and kept in CPU memory by sample.py/agreement.py
@@ -75,6 +77,7 @@ SETTINGS={
         "nets":["scratch"],
         # 32x32 latents: CFDM at 8x8, 5x5 patches at 16 and 32
         "pyramid":"--coarse_size 8 --patch_size 5",
+        "patch_sweep":[7,9],
     },
 }
 for cfg in SETTINGS.values():
@@ -97,6 +100,16 @@ pyramid_variants={
     "pyramid_keep_half":"--heatmap_keep 0.25 --heatmap_random 0.25 --heatmap_overlap 0.5",
     "pyramid_keep_hm":"--heatmap_keep 0.25 --heatmap_random 0.25 --heatmap_lambda 1",
 }
+# the plain pyramid (no heatmap) with one setting changed, where the patch levels are cheap (patch_sweep in SETTINGS):
+# bigger patches (more context, so overlapping patches agree on their sources and the fold blurs less, but closer to
+# copying: a full-image patch is retrieval), a narrower fold window, and 4x the patch images
+def pyramid_sweep(cfg:dict)->dict:
+    runs={f"pyramid_p{p}":f"--patch_size {p}" for p in cfg.get("patch_sweep",[])}
+    if runs:
+        runs.update({"pyramid_rho0.1":"--fold_rho 0.1","pyramid_K200":"--patch_images 200"})
+    return runs
+
+
 # fine-tuning starts from the checkpoint (lower lr); scratch training from random init
 train_flags={"ft":"--init pretrained --cross_attention --lr 2e-5","scratch":"--init scratch --cross_attention --lr 1e-4"}
 

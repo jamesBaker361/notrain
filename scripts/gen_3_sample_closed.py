@@ -1,8 +1,9 @@
 # stage 3 (after 1; can run alongside 2): the closed-form samplers: the retrieval baseline, Kamb & Ganguli's ls
 # machine, the whole-image CFDM on the prompt's top-K CLIP matches, the pyramid's CFDM layout alone (upsampled:
-# what the patch levels add), and each pyramid variant (pyramid_variants)
+# what the patch levels add), each pyramid variant (pyramid_variants), and the patch size / fold / patch image sweep
+# where it's cheap (pyramid_sweep)
 # usage: python scripts/gen_3_sample_closed.py [setting ...] | bash
-from experiment_config import selected_settings,setting,sbatch,finished,metrics,cfdm_flags,pyramid_variants
+from experiment_config import selected_settings,setting,sbatch,finished,metrics,cfdm_flags,pyramid_variants,pyramid_sweep
 
 for name in selected_settings():
     cfg=setting(name)
@@ -13,7 +14,8 @@ for name in selected_settings():
     if cfg.get("cfdm",True):
         runs["cfdm"]=f"--method cfdm {cfdm_flags}"
     runs["cfdm_upsample"]=f"--method pyramid --pyramid_upsample {cfdm_flags} {cfg.get('pyramid','')}"
-    for variant,flags in pyramid_variants.items():
+    # later flags win, so the sweep's override the setting's pyramid geometry
+    for variant,flags in {**pyramid_variants,**pyramid_sweep(cfg)}.items():
         runs[variant]=f"--method pyramid {cfdm_flags} --pyramid_steps 10 {cfg.get('pyramid','')} --tokens {cfg['tokens']} {flags}"
     for label,flags in runs.items():
         run=f"{name}_{label}{cfg['sharp_suffix']}"
