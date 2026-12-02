@@ -21,4 +21,5 @@ for name in selected_settings():
         run=f"{name}_{label}{cfg['sharp_suffix']}"
         if finished(f"outputs/{run}"):
             continue
-        print(sbatch(label,f"sample/{run}",f"sample.py --bank {cfg['bank']} --prompt_file {cfg['prompts']} --w 0 1 4 {metrics} {flags} {cfg['sharp_flags']} --output_dir outputs/{run}"))
+        print(sbatch(label,f"sample/{run}",f"sample.py --bank {cfg['bank']} --prompt_file {cfg['prompts']} --w 0 1 4 {metrics} {flags} {cfg['sharp_flags']} --output_dir outputs/{run}",
+                     script=cfg.get("sample_script","runpygpu_chip.sh")))

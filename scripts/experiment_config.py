@@ -74,6 +74,8 @@ SETTINGS={
         "channels":32,
         "train":"--batch_size 16 --gradient_checkpointing --max_steps 50000",
         "train_script":"runpygpu_chip_heavy.sh",
+        # the FLUX.2 VAE decode runs out of memory on the 10.5GB GPUs (the g20 nodes mix those with 24GB ones)
+        "sample_script":"runpygpu_chip_heavy.sh",
         "nets":["scratch"],
         # 32x32 latents: CFDM at 8x8, 5x5 patches at 16 and 32
         "pyramid":"--coarse_size 8 --patch_size 5",
