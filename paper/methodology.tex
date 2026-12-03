@@ -123,7 +123,7 @@ Query patch $l$ is described by $\psi_l=\phi^{\ell}_{y_l x_l}\big(x^{(\ell+1)}\b
   D_t(q_l) = \sum_j \operatorname{softmax}_j\!\Big(-\frac{\lVert q_l-t\,y_j\rVert^2}{2(1-t)^2} + \beta_j + \mu\,\langle \psi_l,\varphi_j\rangle\Big)\, y_j .
   \label{eq:patch_dino}
 \end{equation}
-The DINO term is fixed over the level's steps. It therefore decides the sources in the early steps, where the pixel term is weak, and the pixels decide them in the late steps. A level uses Eq.~\eqref{eq:patch_dino} only while a patch spans at least one DINO token, $p/S_\ell\ge 1/G$; finer levels use Eq.~\eqref{eq:patch} unchanged. The output is still a convex combination of training patches, so the attribution of Sec.~\ref{sec:attribution} is unchanged.
+The DINO term is fixed over the level's steps. It therefore decides the sources in the early steps, where the pixel term is weak, and the pixels decide them in the late steps. DINOv3 features carry a positional bias: tokens at the same position match across images regardless of content~\cite{cuttano2026insid3}. Optionally we remove it as Cuttano et al.\ do, projecting every token onto the orthogonal complement of the top $s$ right singular vectors of the patch tokens of a $\mathcal N(0,I)$ noise input, before normalizing. A level uses Eq.~\eqref{eq:patch_dino} only while a patch spans at least one DINO token, $p/S_\ell\ge 1/G$; finer levels use Eq.~\eqref{eq:patch} unchanged. The output is still a convex combination of training patches, so the attribution of Sec.~\ref{sec:attribution} is unchanged.
 
 \paragraph{Anchor layout.}
 As an alternative to the CFDM, the coarsest level can be built around a single retrieved image. We draw an anchor $x_A$ with $A\sim\operatorname{softmax}(w\log p(x_i\mid c))$ over the top $K_c$ matches, as in the retrieval baseline. Each anchor token $(a,b)$ is then replaced by its semantic neighbors among the other patch images. The candidates are the tokens $f(x_k)_{a'b'}$ of the $K_p$ patch images $k\ne A$ within $R$ cells, $|a-a'|,|b-b'|\le R$. We keep the $m$ with the highest cosine similarity $s$ to $f(x_A)_{ab}$, and weight them by $\gamma=\operatorname{softmax}(s/\tau)$. The same weights give the anchor token's features and the coarse pixels it covers:
@@ -173,7 +173,7 @@ We also sweep the plain pyramid (no heatmap) on the $64$px pixel and FLUX.2 bank
   \item patch size $p\in\{3,5,11,15\}$ ($64$px pixels) and $p\in\{3,7,9\}$ (FLUX.2);
   \item a narrower fold window, $\rho=0.1$;
   \item $K_p=200$ patch images;
-  \item DINO-guided levels (Eq.~\eqref{eq:patch_dino}) with $\mu\in\{10,30\}$;
+  \item DINO-guided levels (Eq.~\eqref{eq:patch_dino}) with $\mu\in\{10,30,100,300\}$, and at $\mu\in\{100,300\}$ also with DINOv2 ViT-S/14~\cite{oquab2023dinov2} ($G=16$) and with DINOv3's positional subspace removed ($s=192$, half of ViT-S's $384$ dimensions, as~\cite{cuttano2026insid3} remove $500$ of ViT-L's $1024$);
   \item the anchor layout, with $m=8$ neighbors within $R=2$ cells and $\tau=0.05$, alone and followed by DINO-guided levels with $\mu=10$.
 \end{itemize}
 DINO features come from DINOv3 ViT-S/16 at $224$px ($G=14$). With these geometries, every patch level of both banks spans at least one DINO token.

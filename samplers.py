@@ -46,6 +46,7 @@ def add_sampler_args(parser):
     parser.add_argument("--heatmap_baseline",type=str,nargs="+",default=["a photo.","an image.","a picture."],help="pyramid: generic texts whose heatmaps, with the other prompts', are averaged and subtracted")
     parser.add_argument("--dino_lambda",type=float,default=0.0,help="pyramid: logit bonus per unit cosine between DINO patch-token descriptors of the query's region of the finished coarser level and each candidate patch's region, at the levels where a patch spans at least one DINO token (0 = off)")
     parser.add_argument("--dino_guide_model",type=str,default="facebook/dinov3-vits16-pretrain-lvd1689m",help="pyramid: the DINO model for --dino_lambda (DINOv3 is gated on the Hub; facebook/dinov2-small works too)")
+    parser.add_argument("--dino_debias_rank",type=int,default=0,help="pyramid: project the top this-many directions of a noise image's DINO tokens out of every token, INSID3's positional debiasing (0 = off; they remove 500 of ViT-L's 1024)")
     parser.add_argument("--dino_guide_size",type=int,default=224,help="pyramid: input side DINO sees for --dino_lambda (224 with 16px tokens: a 14x14 token grid)")
     parser.add_argument("--layout",type=str,default="cfdm",choices=["cfdm","anchor","patches"],help="pyramid: the coarsest level from the CFDM; from one CLIP match drawn from the prompt's prior with every DINO token replaced by an average of its nearest tokens in the other patch images (their coarse pixels, and their features as the first DINO level's queries); or from patch denoising like the other levels (no blend; with --regions the mask is the only layout)")
     parser.add_argument("--regions",action="store_true",help="pyramid: draw an anchor from the prompt's prior and restrict every query patch to bank patches of its own face part in the anchor's label map (center pixels' classes; not the anchor's own patches); the CFDM, if used, starts from the anchor")
@@ -85,8 +86,11 @@ class DinoTokens:
     '''
     DINO patch-token grids for the pyramid's DINO-guided levels: (B,3,H,W) pixels in [-1,1] -> (B,D,g,g) unit
     token features, g = size / the model's patch size
+    debias_rank s > 0 removes the positional subspace as INSID3 does (Cuttano et al., Sec. 3.1): the top s right
+    singular vectors of the patch tokens of a N(0,1) noise input are projected out of every token before it is
+    normalized, so tokens at the same position stop matching across images regardless of content
     '''
-    def __init__(self,model_name:str,device,size:int=224,batch_size:int=32):
+    def __init__(self,model_name:str,device,size:int=224,batch_size:int=32,debias_rank:int=0):
         from transformers import AutoModel
         self.model=AutoModel.from_pretrained(model_name).to(device).eval()
         self.device,self.size,self.batch_size=device,size,batch_size
@@ -96,6 +100,20 @@ class DinoTokens:
         # ImageNet normalization, as both DINOv2 and DINOv3 were trained with
         self.mean=torch.tensor([0.485,0.456,0.406],device=device).view(1,3,1,1)
         self.std=torch.tensor([0.229,0.224,0.225],device=device).view(1,3,1,1)
+        self.basis=None
+        if debias_rank>0:
+            # the noise goes in as the normalized input, at the same size as the images, so the same positions
+            noise=torch.randn(1,3,size,size,generator=torch.Generator().manual_seed(0)).to(device)
+            # on the CPU: cuSOLVER fails on some of the cluster's GPUs
+            _,_,Vh=torch.linalg.svd(self.tokens(noise)[0].cpu().double(),full_matrices=False)
+            assert debias_rank<Vh.shape[0],f"--dino_debias_rank {debias_rank}: the noise image has rank {Vh.shape[0]}"
+            self.basis=Vh[:debias_rank].T.float().to(device)
+
+    @torch.no_grad()
+    def tokens(self,pixel_values:torch.Tensor)->torch.Tensor:
+        # normalized input (B,3,size,size) -> raw patch tokens (B,g*g,D): they come last, after the CLS token (and
+        # DINOv3's register tokens)
+        return self.model(pixel_values=pixel_values).last_hidden_state[:,-self.g*self.g:].float()
 
     @torch.no_grad()
     def grid(self,pixels:torch.Tensor)->torch.Tensor:
@@ -103,9 +121,10 @@ class DinoTokens:
         for i in range(0,pixels.shape[0],self.batch_size):
             x=(pixels[i:i+self.batch_size].to(self.device).float().clamp(-1,1)+1)/2
             x=F.interpolate(x,size=self.size,mode="bicubic",align_corners=False)
-            h=self.model(pixel_values=(x-self.mean)/self.std).last_hidden_state
-            # the patch tokens come last, after the CLS token (and DINOv3's register tokens)
-            h=F.normalize(h[:,-self.g*self.g:].float(),dim=-1)
+            h=self.tokens((x-self.mean)/self.std)
+            if self.basis is not None:
+                h=h-(h@self.basis)@self.basis.T
+            h=F.normalize(h,dim=-1)
             out.append(h.transpose(1,2).reshape(h.shape[0],-1,self.g,self.g))
         return torch.cat(out)
 
@@ -150,11 +169,12 @@ class ClosedForm:
             if (args.dino_lambda!=0 or args.layout=="anchor") and len(sizes)>1:
                 assert bank["space"]=="pixel" or vae is not None,"DINO on a latent bank needs its vae"
                 self.vae=vae
-                self.dino=DinoTokens(args.dino_guide_model,device,args.dino_guide_size)
+                self.dino=DinoTokens(args.dino_guide_model,device,args.dino_guide_size,debias_rank=args.dino_debias_rank)
                 # DINO picks patches while a patch spans at least one DINO token
                 self.dino_levels=[args.dino_lambda!=0 and args.patch_size/min(s)>=self.dino.patch/self.dino.size for s in sizes[:-1]]
                 print(f"DINO-guided patch levels: {[s for s,on in zip(sizes[:-1],self.dino_levels) if on]} "
-                      f"({args.dino_guide_model}, {self.dino.g}x{self.dino.g} tokens, dino_lambda {args.dino_lambda}, layout {args.layout})")
+                      f"({args.dino_guide_model}, {self.dino.g}x{self.dino.g} tokens, positional rank {args.dino_debias_rank} removed, "
+                      f"dino_lambda {args.dino_lambda}, layout {args.layout})")
         if args.method=="ls":
             self.ls_schedule=patch_schedule_from_fracs(args.ls_patch_fracs or CELEBA_PATCH_FRACS,self.shape[-1])
         self._banks={}

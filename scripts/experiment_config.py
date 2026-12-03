@@ -126,7 +126,12 @@ def pyramid_sweep(cfg:dict)->dict:
     if runs:
         runs.update({"pyramid_rho0.1":"--fold_rho 0.1","pyramid_K200":"--patch_images 200"})
         # DINO-guided coarse levels (--dino_lambda): the candidates' DINO patch tokens matched to the coarser level's
-        runs.update({f"pyramid_dino{l}":f"--dino_lambda {l}" for l in [10,30]})
+        runs.update({f"pyramid_dino{l}":f"--dino_lambda {l}" for l in [10,30,100,300]})
+        # the same at the higher weights with DINOv2 (ViT-S/14: 16x16 tokens at 224), and with DINOv3's positional
+        # subspace removed as INSID3 does (half of ViT-S's 384 dimensions, as their 500 of ViT-L's 1024)
+        for l in [100,300]:
+            runs[f"pyramid_dinov2_{l}"]=f"--dino_lambda {l} --dino_guide_model facebook/dinov2-small"
+            runs[f"pyramid_dinodb_{l}"]=f"--dino_lambda {l} --dino_debias_rank 192"
         # the layout from one anchor CLIP match rebuilt from its DINO-token neighbors (--layout anchor) instead of
         # the CFDM, alone and followed by DINO-guided levels
         runs.update({"pyramid_anchor":"--layout anchor","pyramid_anchor_dino10":"--layout anchor --dino_lambda 10"})
