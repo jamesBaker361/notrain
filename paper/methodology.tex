@@ -171,6 +171,7 @@ We compare six patch-selection variants:
 We also sweep the plain pyramid (no heatmap) on the $64$px pixel and FLUX.2 banks, changing one setting at a time:
 \begin{itemize}
   \item patch size $p\in\{3,5,11,15\}$ ($64$px pixels) and $p\in\{3,7,9\}$ (FLUX.2);
+  \item the coarsest level, $S_J\in\{4,8,32\}$ ($64$px pixels) and $S_J\in\{4,16\}$ (FLUX.2);
   \item a narrower fold window, $\rho=0.1$;
   \item $K_p=200$ patch images;
   \item DINO-guided levels (Eq.~\eqref{eq:patch_dino}) with $\mu\in\{10,30,100,300\}$, and at $\mu\in\{100,300\}$ also with DINOv2 ViT-S/14~\cite{oquab2023dinov2} ($G=16$) and with DINOv3's positional subspace removed ($s=192$, half of ViT-S's $384$ dimensions, as~\cite{cuttano2026insid3} remove $500$ of ViT-L's $1024$);

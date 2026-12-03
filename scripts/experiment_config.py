@@ -50,6 +50,8 @@ SETTINGS={
         "nets":["ft","scratch"],
         # plain pyramid sweep against the 7x7 default (pyramid_sweep)
         "patch_sweep":[3,5,11,15],
+        # coarsest level (the CFDM's) against 16: 4 leaves an 8x8 first patch level, 32 a single patch level at 64
+        "coarse_sweep":[4,8,32],
     },
     "celebahq_pix256":{
         # 28000 x 196608 pixels: stored in float16 (11GB) and kept in CPU memory by sample.py/agreement.py
@@ -84,6 +86,8 @@ SETTINGS={
         # 32x32 latents: CFDM at 8x8, 5x5 patches at 16 and 32
         "pyramid":"--coarse_size 8 --patch_size 5",
         "patch_sweep":[3,7,9],
+        # against 8: 2 would leave a 4x4 first patch level, smaller than the 5x5 patches
+        "coarse_sweep":[4,16],
     },
 }
 SETTINGS["imagenet_flux2"]={
@@ -123,6 +127,7 @@ pyramid_variants={
 # copying: a full-image patch is retrieval), smaller ones (the other way), a narrower fold window, and 4x the patch images
 def pyramid_sweep(cfg:dict)->dict:
     runs={f"pyramid_p{p}":f"--patch_size {p}" for p in cfg.get("patch_sweep",[])}
+    runs.update({f"pyramid_c{c}":f"--coarse_size {c}" for c in cfg.get("coarse_sweep",[])})
     if runs:
         runs.update({"pyramid_rho0.1":"--fold_rho 0.1","pyramid_K200":"--patch_images 200"})
         # DINO-guided coarse levels (--dino_lambda): the candidates' DINO patch tokens matched to the coarser level's
