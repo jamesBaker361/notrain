@@ -70,7 +70,7 @@ def main(args):
     vae=load_bank_vae(bank,device)
     text_embeds=encode_texts_clip(clip_model,clip_processor,prompts,device)
     log_priors=text_log_prior(text_embeds,T,bank["logit_scale"])
-    sampler=ClosedForm(args,bank,X,T,log_priors,text_embeds,clip_model,clip_processor,device)
+    sampler=ClosedForm(args,bank,X,T,log_priors,text_embeds,clip_model,clip_processor,device,vae)
     lpips=LpipsDiversity(device,args.lpips_net).model if args.lpips_net else None
     dino=None
     if args.dino_model:

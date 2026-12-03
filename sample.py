@@ -109,7 +109,7 @@ def main(args):
         generator=torch.Generator(device=device).manual_seed(args.seed)
         scale=median_distance(X,generator=generator)
     else:
-        sampler=ClosedForm(args,bank,X,T,log_priors,text_embeds,clip_model,clip_processor,device)
+        sampler=ClosedForm(args,bank,X,T,log_priors,text_embeds,clip_model,clip_processor,device,vae)
         scale=sampler.scale
 
     os.makedirs(args.output_dir,exist_ok=True)

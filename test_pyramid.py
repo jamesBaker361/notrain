@@ -2,7 +2,7 @@ import torch
 import torch.nn.functional as F
 import pytest
 from pyramid import (pyramid_sizes,downsample_flat,gaussian_window,token_overlap,token_to_patches,build_patch_bank,patch_denoise,
-                     image_denoise,blend,build_pyramid_banks,sample_pyramid,resize)
+                     image_denoise,blend,build_pyramid_banks,sample_pyramid,resize,patch_features)
 
 
 @pytest.fixture
@@ -206,3 +206,52 @@ def test_sample_pyramid_attribution(images):
     # same samples with or without attribution
     plain=sample_pyramid(3,coarse,(3,16,16),banks,8,5,sigma=0.1,M=2,cfdm_steps=5,steps=3,generator=torch.Generator().manual_seed(0))
     assert torch.allclose(out,plain,atol=1e-6)
+
+
+def test_patch_features_pool_the_covered_tokens():
+    # left half of the token grid is feature e0, right half e1: patches inside one half get that feature, a patch
+    # straddling the middle the normalized overlap-weighted mix
+    e=torch.eye(2)
+    tokens=torch.zeros(1,2,4,4)
+    tokens[0,:,:,:2]=e[0][:,None,None]
+    tokens[0,:,:,2:]=e[1][:,None,None]
+    feat=patch_features(tokens,(16,16),4).reshape(13,13,2)
+    assert torch.allclose(feat[0,0],e[0]) and torch.allclose(feat[0,12],e[1])
+    # x=6: pixels 6..9, two in each half
+    assert torch.allclose(feat[5,6],F.normalize(torch.ones(2),dim=0),atol=1e-6)
+
+
+def test_dino_term_picks_the_matching_image(images):
+    # at t=0 the pixel term is flat, so the DINO term alone decides: every query matching image 2's feature
+    # takes all its mass from image 2's patches
+    x,g=images
+    tokens=torch.eye(4)[:,:,None,None].expand(4,4,4,4)
+    bank=build_patch_bank(x,5,feat_tokens=tokens,dino_lambda=50.0)
+    assert bank["feat"].shape==(4*12*12,4)
+    q=torch.randn(10,75,generator=g)
+    out,attr=patch_denoise(q,bank,0.0,return_attribution=True,q_feat=torch.eye(4)[2].expand(10,4))
+    assert torch.allclose(attr["mass"][:,2],torch.ones(10),atol=1e-6)
+    assert torch.allclose(out,bank["patches"][bank["parent"]==2].mean(0).expand(10,-1),atol=1e-4)
+    # no query features, or dino_lambda 0: the plain denoiser
+    plain=build_patch_bank(x,5)
+    assert build_patch_bank(x,5,feat_tokens=tokens,dino_lambda=0.0)["feat"] is None
+    assert torch.allclose(patch_denoise(q,bank,0.5),patch_denoise(q,plain,0.5),atol=1e-6)
+
+
+def test_sample_pyramid_dino_guided(images):
+    # the DINO term only reweights real patches: the output still lies on the bank's patch manifold, and the
+    # attribution is still exact
+    x,g=images
+    shape=(3,16,16)
+    coarse=downsample_flat(x.flatten(1),shape,(8,8),"cpu")
+    proj=torch.randn(3,6,generator=g)
+    # a stand-in for DINO: a 4x4 grid of fixed random projections of the image's colors
+    grid=lambda imgs:F.normalize(torch.einsum("bchw,cd->bdhw",resize(imgs,(4,4)),proj),dim=1)
+    banks=build_pyramid_banks(x,8,5,dino_tokens=[grid(resize(x,(8,8)))],dino_lambda=10.0)
+    assert banks[0]["feat"].shape==(4*12*12,6)
+    out,attr=sample_pyramid(4,coarse,shape,banks,8,5,sigma=0.0,cfdm_steps=20,start_t=0.5,steps=20,generator=g,
+                            return_attribution=True,query_tokens=grid)
+    assert out.shape==(4,3*16*16) and torch.isfinite(out).all()
+    assert torch.allclose(attr["content"]["maps"].sum(1),torch.ones(4,16,16),atol=1e-5)
+    with pytest.raises(AssertionError):
+        sample_pyramid(1,coarse,shape,banks,8,5,sigma=0.0,generator=g)
