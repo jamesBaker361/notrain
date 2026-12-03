@@ -20,7 +20,11 @@
 #   celebahq_flux2   the normalized 32x32x32 latents of the FLUX.2 autoencoder (black-forest-labs/FLUX.2-dev, gated:
 #                    accept its license and log in on the cluster); no checkpoint in that space, so one scratch net
 #                    (the ldm-celebahq-256 UNet with 32 channels at 32x32)
-# all four share one file of CLIP token embeddings (clip_tokens.py): CLIP sees the original images whatever the space
+# and one non-face setting, to see whether the FLUX.2 results hold on images without a shared layout:
+#   imagenet_flux2   all 50k images of ImageNet-1k's validation split at 256px (benjamin-paine/imagenet-1k-256x256,
+#                    0.7GB; its 20GB train split is class-sorted), shuffled, the last 2k held out; set up like
+#                    celebahq_flux2 but with its own BLIP captions, CLIP tokens and prompts
+# the four CelebA-HQ settings share one file of CLIP token embeddings (clip_tokens.py): CLIP sees the original images whatever the space
 # trained nets per setting: the checkpoint as-is (unconditional), the checkpoint + cross-attention fine-tuned on
 # captions ("ft"), and the same architecture + cross-attention trained from scratch on our bank ("scratch")
 # FID/KID need torch-fidelity in the cluster env: pip install torch-fidelity
@@ -82,8 +86,16 @@ SETTINGS={
         "patch_sweep":[3,7,9],
     },
 }
+SETTINGS["imagenet_flux2"]={
+    **SETTINGS["celebahq_flux2"],
+    "embed":"--dataset benjamin-paine/imagenet-1k-256x256 --data_files 'data/validation-*.parquet' --shuffle --limit 50000 --holdout 2000 --space flux2 --resolution 256 --mixed_precision bf16",
+    "prompts":"prompts/imagenet.txt",
+    "tokens":"banks/imagenet_tokens.pt",
+}
 for cfg in SETTINGS.values():
-    cfg.update({"blip":True,"prompts":"prompts/celeb.txt","tokens":TOKENS})
+    cfg.setdefault("prompts","prompts/celeb.txt")
+    cfg.setdefault("tokens",TOKENS)
+    cfg["blip"]=True
 # CLIP score uses a different CLIP than the one conditioning the samplers (the bank's ViT-L/14)
 # 2000 samples (FID is biased upward at small N; fid_std is its bootstrap std), and a text-alignment score from
 # outside the CLIP family (BLIP image-text matching)
