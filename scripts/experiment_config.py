@@ -123,6 +123,9 @@ def pyramid_sweep(cfg:dict)->dict:
         runs.update({"pyramid_rho0.1":"--fold_rho 0.1","pyramid_K200":"--patch_images 200"})
         # DINO-guided coarse levels (--dino_lambda): the candidates' DINO patch tokens matched to the coarser level's
         runs.update({f"pyramid_dino{l}":f"--dino_lambda {l}" for l in [10,30]})
+        # the layout from one anchor CLIP match rebuilt from its DINO-token neighbors (--layout anchor) instead of
+        # the CFDM, alone and followed by DINO-guided levels
+        runs.update({"pyramid_anchor":"--layout anchor","pyramid_anchor_dino10":"--layout anchor --dino_lambda 10"})
     return runs
 
 

@@ -21,6 +21,12 @@ the candidate's, pooled over its region of its own image brought to that same co
 grows as t^2/(1-t)^2, so the early steps pick sources by what DINO says belongs there and the late ones by
 the pixels.
 
+The layout can come from a single anchor image instead of the CFDM (anchor_layout): one CLIP match drawn from
+the prompt's prior, whose every DINO token is replaced by a softmax(cos / tau) average of its k nearest tokens
+among the other patch images, within a few cells of its own position. The same weights average those tokens'
+coarse pixels into the coarsest level and their features into the first DINO level's query descriptors, so
+the anchor gives the arrangement and none of the pixels.
+
 Every output is an exact convex combination of training data, which is what makes it attributable: the coarse
 CFDM sample is sum_i w_i x_i (cfdm.sample), and the finest level's last step is a window-weighted fold of
 softmax averages of training patches, so each output pixel is exactly a weighted sum of training pixels: of the
@@ -343,14 +349,59 @@ def build_pyramid_banks(images:torch.Tensor,coarse_size:int,p:int,log_prior:torc
 
 
 @torch.no_grad()
+def anchor_layout(anchor_tokens:torch.Tensor,tokens:torch.Tensor,coarse:torch.Tensor,k:int=8,radius:int=2,
+                  tau:float=0.05,exclude:torch.Tensor=None):
+    '''
+    anchor_tokens: (n,D,g,g) the anchors' unit DINO tokens, tokens: (K,D,g,g) the patch images', coarse: (K,C,h,w)
+    the patch images at the coarsest level; exclude: (n,K) bool, candidates an anchor may not use (itself)
+    every anchor token (i,j) takes its k most similar tokens (i',j') of the patch images with |i-i'|,|j-j'| <=
+    radius, weighted softmax(cos / tau); every coarse pixel takes those weights from the token it lies in and
+    applies them to the patch images' pixels shifted by the same offset (in coarse pixels), clamped at the border
+    returns (layout (n,C,h,w), features (n,D,g,g): the unit weighted means of the neighbor tokens, mass (n,K): each
+    patch image's share of the layout's pixels)
+    '''
+    n,D,g,_=anchor_tokens.shape
+    K,C,h,w=coarse.shape
+    S=2*radius+1
+    # every token's (2r+1)^2 neighborhood: (K,D,S*S,g*g), with the out-of-grid cells marked invalid
+    nbhd=F.unfold(tokens,S,padding=radius).reshape(K,D,S*S,g*g)
+    valid=F.unfold(torch.ones(1,1,g,g,device=tokens.device),S,padding=radius).reshape(S*S,g*g)>0
+    sim=torch.einsum("ndp,kdsp->npks",anchor_tokens.flatten(2),nbhd)
+    sim=sim.masked_fill(~valid.T[None,:,None,:],-math.inf)
+    if exclude is not None:
+        sim=sim.masked_fill(exclude[:,None,:,None],-math.inf)
+    top=torch.topk(sim.reshape(n,g*g,K*S*S),k,dim=-1)
+    weight=torch.softmax(top.values/tau,dim=-1)
+    img,off=top.indices//(S*S),top.indices%(S*S)
+    pos=torch.arange(g*g,device=tokens.device)[None,:,None].expand_as(img)
+    feat=nbhd.permute(0,2,3,1)[img,off,pos]
+    feat=F.normalize((weight[...,None]*feat).sum(2),dim=-1).transpose(1,2).reshape(n,D,g,g)
+    # each coarse pixel's token, and its neighbors' offsets in coarse pixels
+    ty=(torch.arange(h,device=tokens.device)*g)//h
+    tx=(torch.arange(w,device=tokens.device)*g)//w
+    tok=(ty[:,None]*g+tx[None,:]).flatten()
+    wt,im,of=weight[:,tok],img[:,tok],off[:,tok]
+    dy=torch.round((of//S-radius).float()*h/g).long()
+    dx=torch.round((of%S-radius).float()*w/g).long()
+    yy=(torch.arange(h,device=tokens.device).repeat_interleave(w)[None,:,None]+dy).clamp(0,h-1)
+    xx=(torch.arange(w,device=tokens.device).repeat(h)[None,:,None]+dx).clamp(0,w-1)
+    pix=coarse.permute(0,2,3,1)[im,yy,xx]
+    layout=(wt[...,None]*pix).sum(2).reshape(n,h,w,C).permute(0,3,1,2)
+    mass=torch.zeros(n,K,device=tokens.device).scatter_add_(1,im.flatten(1),wt.flatten(1))/(h*w)
+    return layout,feat,mass
+
+
+@torch.no_grad()
 def sample_pyramid(n:int,coarse_X:torch.Tensor,shape:tuple,banks:list,coarse_size:int,p:int,log_prior:torch.Tensor=None,
                    w:float=1.0,sigma:float=0.0,M:int=1,cfdm_steps:int=50,start_t:float=0.0,steps:int=10,rho:float=0.2,
                    eta:float=0.0,generator:torch.Generator=None,max_elements:int=2**27,return_levels:bool=False,
-                   return_attribution:bool=False,topk:int=8,n_sources:int=4,query_tokens=None):
+                   return_attribution:bool=False,topk:int=8,n_sources:int=4,query_tokens=None,layout=None):
     '''
     coarse_X: (N,C*hc*wc) bank points at the coarsest level (downsample_flat), with log_prior (N,) for the CFDM
     there; sigma is the absolute CFDM smoothing; shape: (C,H,W) at full resolution; banks: build_pyramid_banks
     query_tokens: (n,C,h,w) finished level -> (n,D,g,g) DINO token grids, for the levels whose bank has feat
+    layout: (coarsest level (n,C,h,w), its DINO features (n,D,g,g) or None) in place of the CFDM (anchor_layout);
+    the features are the first patch level's query descriptors; attribution["layout"] is then None
     returns (n,C*H*W), with return_levels also every finished level, coarsest first, and with return_attribution
     also {"layout": (n,N) the CFDM's convex weights over coarse_X, "content": the finest level's image_denoise
     attribution (per-pixel shares of the K patch images and top source pixels), or None without patch levels}
@@ -358,17 +409,23 @@ def sample_pyramid(n:int,coarse_X:torch.Tensor,shape:tuple,banks:list,coarse_siz
     C,H,W=shape
     sizes=pyramid_sizes(H,W,coarse_size)
     assert len(banks)==len(sizes)-1,f"{len(banks)} banks for {len(sizes)} levels"
-    x=sample(n,coarse_X,log_prior,w=w,sigma=sigma,M=M,steps=cfdm_steps,start_t=start_t,generator=generator,
-             return_weights=return_attribution)
     attribution={"layout":None,"content":None}
-    if return_attribution:
-        x,attribution["layout"]=x
+    if layout is not None:
+        x,layout_feat=layout
+    else:
+        layout_feat=None
+        x=sample(n,coarse_X,log_prior,w=w,sigma=sigma,M=M,steps=cfdm_steps,start_t=start_t,generator=generator,
+                 return_weights=return_attribution)
+        if return_attribution:
+            x,attribution["layout"]=x
     x=x.reshape(n,C,*sizes[-1])
     levels=[x]
     for j,(size,bank) in enumerate(zip(reversed(sizes[:-1]),reversed(banks))):
         finest=j==len(banks)-1
         q_feat=None
-        if bank.get("feat") is not None:
+        if bank.get("feat") is not None and j==0 and layout_feat is not None:
+            q_feat=patch_features(layout_feat,size,p)
+        elif bank.get("feat") is not None:
             assert query_tokens is not None,"a bank with DINO features needs query_tokens"
             q_feat=patch_features(query_tokens(x),size,p)
         x=sample_level(n,bank,(C,*size),p,x,steps,rho,eta,generator,max_elements,return_attribution and finest,

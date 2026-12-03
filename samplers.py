@@ -4,7 +4,8 @@ the closed-form samplers over one bank, shared by sample.py and attribution.py:
     cfdm       smoothed CFDM (cfdm.py) over those matches, at full resolution
     pyramid    that CFDM at the coarsest pyramid level, then closed-form patch levels (pyramid.py); with
                --pyramid_upsample the CFDM layout alone, bicubic-upsampled (what the patch levels add); with
-               --dino_lambda the coarse patch levels also match DINO patch tokens (DinoTokens)
+               --dino_lambda the coarse patch levels also match DINO patch tokens (DinoTokens); with --layout
+               anchor one CLIP match rebuilt from its DINO-token neighbors replaces the CFDM (anchor_layout)
     ls         Kamb & Ganguli's local score machine (els.py) over those matches
 every sample of retrieval, cfdm and pyramid is an exact convex combination of training data, so generate() can
 return its exact attribution, and can run on the bank without some images (exclude): an exact leave-k-out
@@ -15,7 +16,7 @@ import math
 import torch
 import torch.nn.functional as F
 from cfdm import top_k_subset,sample,median_distance
-from pyramid import pyramid_sizes,downsample_flat,build_pyramid_banks,sample_pyramid,resize
+from pyramid import pyramid_sizes,downsample_flat,build_pyramid_banks,sample_pyramid,resize,anchor_layout
 from els import machine_sample,patch_schedule_from_fracs,CELEBA_PATCH_FRACS
 from bank import encode_texts_clip,tokens_path,bank_to_pixels
 
@@ -44,6 +45,10 @@ def add_sampler_args(parser):
     parser.add_argument("--dino_lambda",type=float,default=0.0,help="pyramid: logit bonus per unit cosine between DINO patch-token descriptors of the query's region of the finished coarser level and each candidate patch's region, at the levels where a patch spans at least one DINO token (0 = off)")
     parser.add_argument("--dino_guide_model",type=str,default="facebook/dinov3-vits16-pretrain-lvd1689m",help="pyramid: the DINO model for --dino_lambda (DINOv3 is gated on the Hub; facebook/dinov2-small works too)")
     parser.add_argument("--dino_guide_size",type=int,default=224,help="pyramid: input side DINO sees for --dino_lambda (224 with 16px tokens: a 14x14 token grid)")
+    parser.add_argument("--layout",type=str,default="cfdm",choices=["cfdm","anchor"],help="pyramid: the coarsest level from the CFDM, or from one CLIP match drawn from the prompt's prior with every DINO token replaced by an average of its nearest tokens in the other patch images (their coarse pixels, and their features as the first DINO level's queries)")
+    parser.add_argument("--anchor_k",type=int,default=8,help="pyramid --layout anchor: neighbor tokens averaged per anchor token")
+    parser.add_argument("--anchor_radius",type=int,default=2,help="pyramid --layout anchor: neighbors come from within this many token cells of the anchor token's position")
+    parser.add_argument("--anchor_tau",type=float,default=0.05,help="pyramid --layout anchor: softmax temperature on the neighbors' cosine similarities")
     parser.add_argument("--ls_patch_fracs",type=float,nargs="+",default=None,help="ls: 10 patch sizes from noise to data as fractions of the side, applied at the noise levels of 10-step DDIM on the linear schedule (default: Lukoianov et al.'s CelebA-64 fit)")
     parser.add_argument("--ls_chunk",type=int,default=1024,help="ls: at most this many training images per chunk (fewer for big batches, for memory)")
     parser.add_argument("--attr_topk",type=int,default=8,help="pyramid attribution: bank patches kept per query patch for the per-pixel sources")
@@ -131,14 +136,15 @@ class ClosedForm:
                 # every prompt's heatmaps, minus their mean over all prompts and the generic baseline texts
                 self.heat_texts=torch.cat([text_embeds,encode_texts_clip(clip_model,clip_processor,args.heatmap_baseline,device)])
                 self.tokens=load_bank_tokens(args.tokens or tokens_path(args.bank),bank,T,device)
-            if args.dino_lambda!=0 and len(sizes)>1:
-                assert bank["space"]=="pixel" or vae is not None,"--dino_lambda on a latent bank needs its vae"
+            assert args.layout=="cfdm" or len(sizes)>1,"--layout anchor needs patch levels"
+            if (args.dino_lambda!=0 or args.layout=="anchor") and len(sizes)>1:
+                assert bank["space"]=="pixel" or vae is not None,"DINO on a latent bank needs its vae"
                 self.vae=vae
                 self.dino=DinoTokens(args.dino_guide_model,device,args.dino_guide_size)
                 # DINO picks patches while a patch spans at least one DINO token
-                self.dino_levels=[args.patch_size/min(s)>=self.dino.patch/self.dino.size for s in sizes[:-1]]
+                self.dino_levels=[args.dino_lambda!=0 and args.patch_size/min(s)>=self.dino.patch/self.dino.size for s in sizes[:-1]]
                 print(f"DINO-guided patch levels: {[s for s,on in zip(sizes[:-1],self.dino_levels) if on]} "
-                      f"({args.dino_guide_model}, {self.dino.g}x{self.dino.g} tokens, dino_lambda {args.dino_lambda})")
+                      f"({args.dino_guide_model}, {self.dino.g}x{self.dino.g} tokens, dino_lambda {args.dino_lambda}, layout {args.layout})")
         if args.method=="ls":
             self.ls_schedule=patch_schedule_from_fracs(args.ls_patch_fracs or CELEBA_PATCH_FRACS,self.shape[-1])
         self._banks={}
@@ -164,7 +170,8 @@ class ClosedForm:
         '''
         args=self.args
         if exclude is None and (p,w) in self._banks:
-            return self._banks[(p,w)]
+            banks,info,idx,self.sharp_tokens=self._banks[(p,w)]
+            return banks,info,idx
         N=self.X.shape[0]
         if w==0:
             # unconditional: random images, no text prior or heatmap (the CLIP matches would themselves be conditioning)
@@ -188,11 +195,17 @@ class ClosedForm:
         keep=args.heatmap_keep if heat is not None else 1.0
         # the random share of --heatmap_random has its own seed, so a counterfactual draws its noise like the original
         bank_gen=torch.Generator(device=self.device).manual_seed(args.seed+p)
-        dino_tokens=None
+        dino_tokens,self.sharp_tokens=None,None
         if self.dino is not None:
-            # each level's candidates as blurry as its queries: the images at the next coarser level's resolution
+            # the anchor layout's neighbors, and its features' first-level candidates: the full-resolution images
+            if args.layout=="anchor":
+                self.sharp_tokens=self.dino_grid(images)
+            # each level's candidates as blurry as its queries: the images at the next coarser level's resolution,
+            # except the first level's after an anchor layout, whose queries are sharp tokens
             sizes=pyramid_sizes(self.shape[1],self.shape[2],args.coarse_size)
-            dino_tokens=[self.dino_grid(resize(images,sizes[j+1])) if on else None for j,on in enumerate(self.dino_levels)]
+            last=len(self.dino_levels)-1
+            dino_tokens=[(self.sharp_tokens if args.layout=="anchor" and j==last else self.dino_grid(resize(images,sizes[j+1])))
+                         if on else None for j,on in enumerate(self.dino_levels)]
         banks=build_pyramid_banks(images,args.coarse_size,args.patch_size,prior,w,heat,args.heatmap_lambda,
                                   keep,args.heatmap_random,bank_gen,args.heatmap_overlap,dino_tokens,args.dino_lambda)
         info={"patches_per_level":[b["patches"].shape[0] for b in banks],
@@ -201,7 +214,7 @@ class ClosedForm:
         if exclude is None:
             print(f"prompt {p} w={w}: patch banks {info}")
             # only the latest: callers loop over one (p,w) at a time, and at 256px each set is ~0.5GB of GPU memory
-            self._banks={(p,w):(banks,info,idx)}
+            self._banks={(p,w):(banks,info,idx,self.sharp_tokens)}
         return banks,info,idx
 
     def generate(self,p:int,w:float,n:int,exclude:torch.Tensor=None,attribution:bool=False,seed:int=None):
@@ -213,7 +226,8 @@ class ClosedForm:
                 the CFDM's at the coarsest level); "content": (n,N) the exact share of each bank image in the
                 output pixels (the finest patch level; = layout for retrieval and cfdm); pyramid only: "maps"
                 (n,K,H,W) per-pixel shares of the patch images "images" (K,), and "sources" {image (bank row),
-                y, x, weight}: (n,H,W,attr_sources) each output pixel's top source pixels
+                y, x, weight}: (n,H,W,attr_sources) each output pixel's top source pixels; with --layout anchor, "layout" is
+                each bank image's share of the coarse layout's pixels and "anchor" (n,) the bank rows of the anchors
         '''
         args,X=self.args,self.X
         assert not attribution or args.method!="ls","the ls machine has no exact attribution"
@@ -280,14 +294,36 @@ class ClosedForm:
                 attr={"layout":weights,"content":weights}
             return out,prior_mass,{},attr
         banks,info,idx=self.patch_banks(p,w,exclude)
+        layout,anchor=None,None
+        if args.layout=="anchor":
+            # the anchor: one image drawn from the w-sharpened prior over the top-k matches, as retrieval draws them
+            if log_prior is None:
+                pick=torch.randint(N if sub is None else sub.numel(),(n,),generator=self.generator,device=self.device)
+            else:
+                pick=torch.multinomial(torch.softmax(w*log_prior,dim=-1),n,replacement=True,generator=self.generator)
+            anchor=(pick if sub is None else sub[pick]).cpu()
+            anchor_tokens=self.dino_grid(X[anchor.to(X.device)].to(self.device).float().reshape(n,*self.shape))
+            images=self.X[idx.to(self.X.device)].to(self.device).float().reshape(-1,*self.shape)
+            coarse_images=resize(images,self.coarse_size)
+            x0,feat,mass=anchor_layout(anchor_tokens,self.sharp_tokens,coarse_images,args.anchor_k,args.anchor_radius,
+                                       args.anchor_tau,exclude=(anchor[:,None]==idx[None,:]).to(self.device))
+            layout=(x0,feat)
         out=sample_pyramid(n,coarse,self.shape,banks,args.coarse_size,args.patch_size,log_prior,w=w,sigma=self.sigma,
                            M=args.M,cfdm_steps=args.steps,start_t=args.start_t,steps=args.pyramid_steps,rho=args.fold_rho,
                            eta=args.eta,generator=self.generator,return_attribution=attribution,topk=args.attr_topk,
-                           n_sources=args.attr_sources,query_tokens=None if self.dino is None else self.dino_grid)
+                           n_sources=args.attr_sources,query_tokens=None if self.dino is None else self.dino_grid,
+                           layout=layout)
         if not attribution:
             return out,prior_mass,info,None
         out,a=out
-        attr={"layout":dense(a["layout"])}
+        if layout is None:
+            attr={"layout":dense(a["layout"])}
+        else:
+            # the coarse layout's pixels come from the patch images; the anchor, which supplies only the
+            # arrangement, is reported on its own
+            layout_mass=torch.zeros(n,N)
+            layout_mass[:,idx]=mass.float().cpu()
+            attr={"layout":layout_mass,"anchor":anchor}
         if a["content"] is None:
             attr["content"]=attr["layout"]
         else:

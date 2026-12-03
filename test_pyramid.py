@@ -2,7 +2,7 @@ import torch
 import torch.nn.functional as F
 import pytest
 from pyramid import (pyramid_sizes,downsample_flat,gaussian_window,token_overlap,token_to_patches,build_patch_bank,patch_denoise,
-                     image_denoise,blend,build_pyramid_banks,sample_pyramid,resize,patch_features)
+                     image_denoise,blend,build_pyramid_banks,sample_pyramid,resize,patch_features,anchor_layout)
 
 
 @pytest.fixture
@@ -255,3 +255,43 @@ def test_sample_pyramid_dino_guided(images):
     assert torch.allclose(attr["content"]["maps"].sum(1),torch.ones(4,16,16),atol=1e-5)
     with pytest.raises(AssertionError):
         sample_pyramid(1,coarse,shape,banks,8,5,sigma=0.0,generator=g)
+
+
+def test_anchor_layout_copies_itself_without_exclusion():
+    # an anchor that is patch image 1, allowed to use itself: every token's best match is itself at offset 0
+    g=torch.Generator().manual_seed(4)
+    tokens=F.normalize(torch.randn(3,16,4,4,generator=g),dim=1)
+    coarse=torch.randn(3,3,8,8,generator=g)
+    layout,feat,mass=anchor_layout(tokens[1:2],tokens,coarse,k=1,radius=1)
+    assert torch.allclose(layout[0],coarse[1]) and torch.allclose(feat[0],tokens[1],atol=1e-6)
+    assert torch.allclose(mass,torch.tensor([[0.0,1.0,0.0]]))
+
+
+def test_anchor_layout_finds_shifted_neighbors():
+    # image 0 is image 1 shifted one token cell (2 coarse pixels) to the left; with image 1 excluded, its tokens
+    # come from image 0 one cell to the left, and so do their pixels
+    g=torch.Generator().manual_seed(5)
+    base=F.normalize(torch.randn(1,16,4,4,generator=g),dim=1)
+    tokens=torch.cat([torch.roll(base,-1,dims=-1),base,F.normalize(torch.randn(1,16,4,4,generator=g),dim=1)])
+    coarse=torch.randn(3,3,8,8,generator=g)
+    exclude=torch.tensor([[False,True,False]])
+    layout,feat,mass=anchor_layout(base,tokens,coarse,k=1,radius=1,tau=0.01,exclude=exclude)
+    # token columns 1..3 (pixel columns 2..7) have their match inside the radius (column 0's wrapped around)
+    assert torch.allclose(layout[0,:,:,2:],coarse[0,:,:,:6])
+    assert mass[0,1]==0 and torch.allclose(mass.sum(1),torch.ones(1))
+    assert torch.allclose(feat[0,:,:,1:],base[0,:,:,1:],atol=1e-6)
+
+
+def test_sample_pyramid_from_anchor_layout(images):
+    x,g=images
+    shape=(3,16,16)
+    proj=torch.randn(3,6,generator=g)
+    grid=lambda imgs:F.normalize(torch.einsum("bchw,cd->bdhw",resize(imgs,(4,4)),proj),dim=1)
+    tokens=grid(x)
+    banks=build_pyramid_banks(x,8,5,dino_tokens=[tokens],dino_lambda=10.0)
+    layout,feat,mass=anchor_layout(tokens[:2],tokens,resize(x,(8,8)),k=3,radius=1,
+                                   exclude=torch.eye(4,dtype=torch.bool)[:2])
+    out,levels,attr=sample_pyramid(2,None,shape,banks,8,5,steps=10,generator=g,return_levels=True,
+                                   return_attribution=True,query_tokens=grid,layout=(layout,feat))
+    assert torch.equal(levels[0],layout) and out.shape==(2,3*16*16)
+    assert attr["layout"] is None and torch.allclose(attr["content"]["maps"].sum(1),torch.ones(2,16,16),atol=1e-5)
