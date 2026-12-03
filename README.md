@@ -59,6 +59,18 @@ sbatch runpygpu_chip.sh sample.py --bank banks/celebahq_pix64.pt --method pyrami
 sbatch runpygpu_chip.sh sample.py --bank banks/celebahq_pix64.pt --method pyramid --heatmap_keep 0.25 --heatmap_random 0.25 --heatmap_lambda 1 --prompt_file prompts/celeb.txt --w 0 1 4
 ```
 
+### Experimental variants
+
+- `--dino_lambda μ`: at the levels where a patch spans at least one DINO token, each candidate's logit also gets μ times the cosine between DINO descriptors (DINOv3 ViT-S/16 by default, `--dino_guide_model`; gated on the Hub) of the query's region of the finished coarser level and the candidate's region of its own image at that coarseness.
+- `--layout anchor`: instead of the CFDM, one CLIP match is drawn from the prior and each of its DINO tokens is replaced by a softmax average of its `--anchor_k` nearest tokens in the other patch images, within `--anchor_radius` cells; the same weights average their coarse pixels into the coarsest level.
+- `--regions`: an anchor is drawn the same way and its CelebAMask-HQ face-part mask decides each query patch's class (its center pixel's); the patch denoiser only looks at bank patches of that class, never the anchor's own. The CFDM starts from the noised anchor so its layout lines up with the mask; `--layout patches` drops the CFDM and makes the coarsest level patch denoising too, so the mask is the only layout. It needs the label maps in bank row order, built once from the official CelebAMask-HQ zip (unzipped: `CelebA-HQ-img/`, `CelebAMask-HQ-mask-anno/`) by matching every bank image to its CelebA-HQ original:
+
+```bash
+sbatch --cpus-per-task=8 --mem=64000 runpycpu_chip.sh masks.py --bank banks/celebahq_pix64.pt --celebamask_dir CelebAMask-HQ --output banks/celebahq_masks.pt
+```
+
+Stage 3 adds the `pyramid_regions` and `pyramid_regions_pure` runs once `banks/celebahq_masks.pt` exists.
+
 ## Evaluation
 
 `sample.py --fid_samples N` generates N extra samples per w, spread across the prompts, and reports:

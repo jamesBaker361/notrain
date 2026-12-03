@@ -2,7 +2,7 @@
 \section{Method}
 \label{sec:method}
 
-We generate text-conditioned images without training any network. Every sample is assembled from a fixed bank of training images by closed-form denoisers. A smoothed closed-form diffusion model sets the global layout at low resolution. At each finer scale, a closed-form patch denoiser adds real detail. Text guides both stages through CLIP~\cite{radford2021clip}: a prior over training images steers the layout, and a per-token decomposition of CLIP's image embedding steers patch selection~\cite{gandelsman2024interpreting}.
+We generate text-conditioned images without training any network. Every sample is assembled from a fixed bank of training images by closed-form denoisers. A smoothed closed-form diffusion model sets the global layout at low resolution. At each finer scale, a closed-form patch denoiser adds real detail. Text guides both stages through CLIP~\cite{radford2021clip}: a prior over training images steers the layout, and a per-token decomposition of CLIP's image embedding steers patch selection~\cite{gandelsman2024interpreting}. Optionally, DINO patch features~\cite{simeoni2025dinov3} also choose patches at the coarse levels, and can replace the smoothed layout with one retrieved image rebuilt from its semantic neighbors (Sec.~\ref{sec:dino}).
 
 Because both stages are closed-form, every sample is an exact convex combination of training data. Its attribution is therefore read off rather than estimated: down to which training pixels, from which images, make up each output pixel (Sec.~\ref{sec:attribution}). Removing images from the bank is the same as retraining without them, so attributions can be checked against exact counterfactuals.
 
@@ -106,15 +106,38 @@ We standardize the score over the level's patch bank to get $\hat{\mathrm{score}
 \end{equation}
 
 \paragraph{Patch filtering.}
-Optionally, we keep only the fraction $\kappa$ of tokens with the highest heat across all $K_p$ retrieved images. We then keep every patch that shares at least one pixel with a kept token. Because every output region snaps to some patch, a bank of only text-relevant patches would tile them everywhere. We therefore also keep a random fraction $r$ of the remaining patches. The kept tokens are the same at every level, and each maps to the patches overlapping it at that level.
+Optionally, we keep only the fraction $\kappa$ of tokens with the highest heat across all $K_p$ retrieved images. We then keep every patch that shares at least one pixel with a kept token, or, in a stricter variant, every patch with at least half of its $p^2$ pixels inside kept tokens; at coarse levels, where no patch may reach that, the threshold is capped at the best-covered patch's share. Because every output region snaps to some patch, a bank of only text-relevant patches would tile them everywhere. We therefore also keep a random fraction $r$ of the remaining patches. The kept tokens are the same at every level, and each maps to the patches overlapping it at that level.
 
 At $w=0$, we use $K_p$ uniformly random images with no bias and no filtering.
+
+\subsection{Semantic patch matching with DINO}
+\label{sec:dino}
+
+\paragraph{DINO-guided levels.}
+The pixel term of Eq.~\eqref{eq:patch} scales as $t^2/(1-t)^2$, so in the first steps of a level the softmax is nearly flat apart from the bias, and source patches are chosen by the image prior alone. We add a semantic term from DINOv3 patch tokens~\cite{simeoni2025dinov3}. Let $f(u)\in\mathbb R^{D\times G\times G}$ be the unit-normalized patch tokens of an image $u$, decoded to pixels if the bank is latent and resized to DINO's input size ($G=14$ for $16$px tokens at $224$px). As in Sec.~\ref{sec:filter}, with $G$ in place of $g$, a stride-1 patch at corner $(y,x)$ of level $\ell$ gets the overlap-weighted mean of the tokens it covers,
+\begin{equation}
+  \phi^{\ell}_{yx}(u) = \operatorname{normalize}\Big(\sum_{a,b} O^{\ell}_{ya}\,O^{\ell}_{xb}\, f(u)_{ab}\Big).
+\end{equation}
+Query patch $l$ is described by $\psi_l=\phi^{\ell}_{y_l x_l}\big(x^{(\ell+1)}\big)$, computed from the finished coarser level (the CFDM layout, for the first patch level). Bank patch $j$ is described by $\varphi_j=\phi^{\ell}_{y_j x_j}\big(\mathcal U\mathcal D\, x_{\pi(j)}\big)$, computed from its parent image brought down to level $\ell+1$ and back, so that queries and candidates are equally blurred. The denoiser becomes
+\begin{equation}
+  D_t(q_l) = \sum_j \operatorname{softmax}_j\!\Big(-\frac{\lVert q_l-t\,y_j\rVert^2}{2(1-t)^2} + \beta_j + \mu\,\langle \psi_l,\varphi_j\rangle\Big)\, y_j .
+  \label{eq:patch_dino}
+\end{equation}
+The DINO term is fixed over the level's steps. It therefore decides the sources in the early steps, where the pixel term is weak, and the pixels decide them in the late steps. A level uses Eq.~\eqref{eq:patch_dino} only while a patch spans at least one DINO token, $p/S_\ell\ge 1/G$; finer levels use Eq.~\eqref{eq:patch} unchanged. The output is still a convex combination of training patches, so the attribution of Sec.~\ref{sec:attribution} is unchanged.
+
+\paragraph{Anchor layout.}
+As an alternative to the CFDM, the coarsest level can be built around a single retrieved image. We draw an anchor $x_A$ with $A\sim\operatorname{softmax}(w\log p(x_i\mid c))$ over the top $K_c$ matches, as in the retrieval baseline. Each anchor token $(a,b)$ is then replaced by its semantic neighbors among the other patch images. The candidates are the tokens $f(x_k)_{a'b'}$ of the $K_p$ patch images $k\ne A$ within $R$ cells, $|a-a'|,|b-b'|\le R$. We keep the $m$ with the highest cosine similarity $s$ to $f(x_A)_{ab}$, and weight them by $\gamma=\operatorname{softmax}(s/\tau)$. The same weights give the anchor token's features and the coarse pixels it covers:
+\begin{align}
+  \psi^{A}_{ab} &= \operatorname{normalize}\Big(\sum_{n=1}^{m}\gamma_n\, f(x_{k_n})_{a'_n b'_n}\Big), \\
+  x^{(J)}(y,x) &= \sum_{n=1}^{m} \gamma_n\, x^{(J)}_{k_n}\big(y+\delta^y_n,\; x+\delta^x_n\big),
+\end{align}
+where $(a,b)$ is the token containing coarse pixel $(y,x)$, and $(\delta^y_n,\delta^x_n)$ is neighbor $n$'s token offset $(a'_n-a,\,b'_n-b)$ in coarse pixels, rounded and clamped at the border. The patch levels then run as before. When the first patch level is DINO-guided, $\psi^{A}$ replaces the descriptors computed from $x^{(J)}$, and its candidates are described from their full-resolution parents, since the anchor's tokens are sharp. The anchor fixes the arrangement (pose, framing) but contributes none of its pixels: $x^{(J)}$ is a convex combination of the other images' coarse pixels.
 
 \subsection{Exact attribution}
 \label{sec:attribution}
 
 \paragraph{Layout.}
-The last CFDM step lands on $x^{(J)}=\bar k_{t}(z)/t=\sum_i a_i\,x_i^{(J)}$, where $a_i$ are the softmax weights of Eq.~\eqref{eq:kt} averaged over the $M$ smoothing perturbations. The weights $a\in\Delta^{K_c}$ are the exact layout attribution: the coarse sample \emph{is} this mixture of training images.
+The last CFDM step lands on $x^{(J)}=\bar k_{t}(z)/t=\sum_i a_i\,x_i^{(J)}$, where $a_i$ are the softmax weights of Eq.~\eqref{eq:kt} averaged over the $M$ smoothing perturbations. The weights $a\in\Delta^{K_c}$ are the exact layout attribution: the coarse sample \emph{is} this mixture of training images. With the anchor layout (Sec.~\ref{sec:dino}), the layout attribution is each patch image's share of the $\gamma$ weights over the coarse pixels. The anchor itself has no pixel share, since it supplies only the arrangement, so we report it separately; deleting it from the bank redraws the anchor.
 
 \paragraph{Content.}
 The last step of the finest level is not blended, so the output is exactly the folded patch estimate. Let $\alpha_{l j}$ be the softmax weight of Eq.~\eqref{eq:patch} that query patch $l$, at top-left corner $(y_l,x_l)$, puts on bank patch $j$, at corner $(y_j,x_j)$ in parent image $\pi(j)$. Output pixel $(y,x)$ is offset $(d_y,d_x)=(y-y_l,x-x_l)$ in every query patch $l$ covering it, so
@@ -145,6 +168,16 @@ We compare six patch-selection variants:
   \item the same, keeping only patches with at least half their pixels in kept tokens;
   \item filtering with random patches plus weighting ($\kappa=0.25$, $r=0.25$, $\lambda=1$).
 \end{itemize}
+We also sweep the plain pyramid (no heatmap) on the $64$px pixel and FLUX.2 banks, changing one setting at a time:
+\begin{itemize}
+  \item patch size $p\in\{3,5,11,15\}$ ($64$px pixels) and $p\in\{3,7,9\}$ (FLUX.2);
+  \item a narrower fold window, $\rho=0.1$;
+  \item $K_p=200$ patch images;
+  \item DINO-guided levels (Eq.~\eqref{eq:patch_dino}) with $\mu\in\{10,30\}$;
+  \item the anchor layout, with $m=8$ neighbors within $R=2$ cells and $\tau=0.05$, alone and followed by DINO-guided levels with $\mu=10$.
+\end{itemize}
+DINO features come from DINOv3 ViT-S/16 at $224$px ($G=14$). With these geometries, every patch level of both banks spans at least one DINO token.
+
 Closed-form baselines and ablations:
 \begin{itemize}
   \item retrieval: training images drawn from $\operatorname{softmax}(w\log p(x_i\mid c))$ over the top $K_c$ matches, the $\sigma\to0$ limit of the CFDM;
@@ -156,7 +189,7 @@ Closed-form baselines and ablations:
 \subsection{Evaluation}
 \label{sec:eval}
 
-We sweep $w\in\{0,1,4\}$. For each $w$ we generate $2000$ samples split evenly across prompts, and report:
+We use six prompts: ``man'', ``woman'', ``smiling woman'', ``smiling man'', ``blonde man'' and ``blonde woman''. We sweep $w\in\{0,1,4\}$. For each $w$ we generate $2000$ samples split evenly across prompts, and report:
 \begin{itemize}
   \item FID and KID (subset size $100$) against $2000$ held-out images, and against $2000$ training images; a much better score against training images than against held-out images indicates memorization. We report the bootstrap standard deviation of FID over resamplings of the samples. In latent spaces, the decoded held-out latents are the autoencoder's reconstructions, so we also score against the real held-out images, the only references comparable across spaces;
   \item a ceiling: $2000$ decoded training images, disjoint from the training references, scored like samples. In a latent space this is the autoencoder's reconstruction limit; in pixel space, the finite-sample floor;
@@ -165,4 +198,8 @@ We sweep $w\in\{0,1,4\}$. For each $w$ we generate $2000$ samples split evenly a
   \item text alignment, measured with an independent CLIP ViT-B/16 so the conditioning model does not grade itself: CLIP score, and prompt accuracy, the fraction of samples whose best-matching prompt is their own. Since our samplers retrieve by CLIP, we also report a score from outside the CLIP family: the match probability of BLIP's image-text matching head~\cite{li2022blip};
   \item diversity: mean pairwise LPIPS~\cite{zhang2018lpips} among samples of the same prompt.
 \end{itemize}
-Baselines are diffusion models trained on the same images: public checkpoints as-is, the same checkpoints fine-tuned with cross-attention to CLIP text tokens, and the same architectures trained from scratch on the bank. The public CelebA-HQ checkpoints were trained on the full dataset, which may include our held-out split, so their held-out scores (and those of their fine-tunes) may be optimistic; the scratch networks, trained only on the bank, are the clean comparison. Following~\cite{lukoianov2025locality}, we also measure how well closed-form denoisers (the ideal denoiser, the CFDM, and the local score machine of~\cite{kamb2024analytic}) predict a trained network's samples from shared initial noise, reporting the median and mean per-sample $r^2$. As in~\cite{kamb2024analytic}, the local score machine's patch size at each step is calibrated to the target network, on noise draws disjoint from the evaluation ones; we also report it with the patch sizes of~\cite{lukoianov2025locality}, which were fitted to an attention-free network.
+\paragraph{Trained baselines.}
+Baselines are diffusion models trained on the same images: public checkpoints as-is, the same checkpoints fine-tuned with cross-attention to CLIP text tokens, and the same architectures trained from scratch on the bank. The architectures are the $\epsilon$-prediction UNets of the public CelebA-HQ checkpoints: the pixel DDPM~\cite{ho2020ddpm} for pixels (run at $64\times64$ for the $64$px bank, where no checkpoint exists, so that setting has no as-is checkpoint and its fine-tune starts from the $256$px weights), and the latent diffusion UNet~\cite{rombach2022ldm} for the VQ latents and, with $32$ input and output channels and from scratch only, for the FLUX.2 latents. Text conditioning adds a cross-attention adapter after every self-attention layer, attending to the ViT-L/14 text token states, with a zero-initialized output projection so a fine-tune starts exactly at the checkpoint. Networks train on the BLIP captions with the caption dropped with probability $0.1$, so the empty caption is the unconditional model and $w$ is the classifier-free guidance scale. Fine-tunes use learning rate $2\times10^{-5}$ and scratch networks $10^{-4}$, with AdamW (no weight decay), $500$ linear warmup steps, bf16 mixed precision and an EMA of decay $0.9999$, which is what we sample. They train for $100$k steps at batch size $64$ ($64$px pixels), $50$k at batch size $8$ ($256$px pixels) and $50$k at batch size $16$ (VQ and FLUX.2 latents). Samples use $50$ deterministic DDIM steps on the same time grid as the closed-form samplers, from the network's noisiest training level. The public CelebA-HQ checkpoints were trained on the full dataset, which may include our held-out split, so their held-out scores (and those of their fine-tunes) may be optimistic; the scratch networks, trained only on the bank, are the clean comparison.
+
+\paragraph{Agreement with a trained network.}
+Following~\cite{lukoianov2025locality}, we also measure how well closed-form denoisers predict the scratch network's samples from shared initial noise: the ideal denoiser (the posterior mean of the whole bank), the CFDM at full resolution, and the local score machine of~\cite{kamb2024analytic}, all over the whole bank and without text (the network with the empty caption). Every method runs $10$ steps on the same grid, from the network's noisiest training level to $t=1$, for $64$ noise draws. We report the median and mean per-sample $r^2$ and the MSE against the network's sample, with the public checkpoint and the fine-tune as other networks for reference. As in~\cite{kamb2024analytic}, the local score machine's patch size at each step is calibrated to the target network: on $8$ further noise draws, along the network's own trajectory, we pick the size (from $1$ pixel to the full image) whose output best matches the network's $x_0$ prediction in median $r^2$. We also report it with the patch sizes of~\cite{lukoianov2025locality}, which were fitted to an attention-free network, each applied at the noise level it was fitted at.

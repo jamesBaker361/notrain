@@ -92,9 +92,13 @@ SETTINGS["imagenet_flux2"]={
     "prompts":"prompts/imagenet.txt",
     "tokens":"banks/imagenet_tokens.pt",
 }
-for cfg in SETTINGS.values():
+# CelebAMask-HQ face-part label maps in the CelebA-HQ banks' row order (masks.py), for the pyramid's --regions;
+# one file for the four CelebA-HQ settings, which hold the same images
+MASKS="banks/celebahq_masks.pt"
+for name,cfg in SETTINGS.items():
     cfg.setdefault("prompts","prompts/celeb.txt")
     cfg.setdefault("tokens",TOKENS)
+    cfg["masks"]=MASKS if name.startswith("celebahq") else None
     cfg["blip"]=True
 # CLIP score uses a different CLIP than the one conditioning the samplers (the bank's ViT-L/14)
 # 2000 samples (FID is biased upward at small N; fid_std is its bootstrap std), and a text-alignment score from
@@ -126,6 +130,11 @@ def pyramid_sweep(cfg:dict)->dict:
         # the layout from one anchor CLIP match rebuilt from its DINO-token neighbors (--layout anchor) instead of
         # the CFDM, alone and followed by DINO-guided levels
         runs.update({"pyramid_anchor":"--layout anchor","pyramid_anchor_dino10":"--layout anchor --dino_lambda 10"})
+        # face-part regions (--regions): an anchor's CelebAMask-HQ mask, every patch matched only to patches of
+        # its own part (not the anchor's), with the CFDM started from the anchor, or with no CFDM at all
+        if cfg.get("masks") and os.path.exists(cfg["masks"]):
+            runs.update({"pyramid_regions":f"--regions --masks {cfg['masks']}",
+                         "pyramid_regions_pure":f"--regions --layout patches --masks {cfg['masks']}"})
     return runs
 
 

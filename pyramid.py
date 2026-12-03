@@ -27,6 +27,11 @@ among the other patch images, within a few cells of its own position. The same w
 coarse pixels into the coarsest level and their features into the first DINO level's query descriptors, so
 the anchor gives the arrangement and none of the pixels.
 
+With face-part label maps (CelebAMask-HQ, masks.py), every patch takes its center pixel's class, and each query
+patch only looks at bank patches of its own class in an anchor's label map (nose queries see nose patches), and
+never at the anchor's own patches; a class with no patches in the bank falls back to all of them. The coarsest
+level can then also be patch denoising from noise (no CFDM, no blend), so the mask is the only layout.
+
 Every output is an exact convex combination of training data, which is what makes it attributable: the coarse
 CFDM sample is sum_i w_i x_i (cfdm.sample), and the finest level's last step is a window-weighted fold of
 softmax averages of training patches, so each output pixel is exactly a weighted sum of training pixels: of the
@@ -102,6 +107,18 @@ def token_to_patches(token:torch.Tensor,size:tuple,p:int)->torch.Tensor:
     return torch.einsum("yi,kij,xj->kyx",O_y,token,O_x).flatten(1)/(p*p)
 
 
+def resize_labels(labels:torch.Tensor,size:tuple)->torch.Tensor:
+    # (B,H,W) integer label maps -> (B,*size), nearest
+    return F.interpolate(labels[:,None].float(),size=tuple(size),mode="nearest")[:,0].long()
+
+
+def center_labels(labels:torch.Tensor,p:int)->torch.Tensor:
+    # (B,H,W) label maps -> (B,L): the center pixel's label of every stride-1 p x p patch, in F.unfold's order
+    H,W=labels.shape[-2:]
+    c=p//2
+    return labels[:,c:c+H-p+1,c:c+W-p+1].flatten(1)
+
+
 def patch_features(tokens:torch.Tensor,size:tuple,p:int)->torch.Tensor:
     '''
     tokens: (K,D,g,g) feature grids (e.g. DINO patch tokens) -> (K,L,D) unit descriptors of every stride-1 p x p
@@ -114,7 +131,8 @@ def patch_features(tokens:torch.Tensor,size:tuple,p:int)->torch.Tensor:
 
 def build_patch_bank(images:torch.Tensor,p:int,log_prior:torch.Tensor=None,w:float=1.0,heat:torch.Tensor=None,
                      heatmap_lambda:float=0.0,keep:float=1.0,random_frac:float=0.0,generator:torch.Generator=None,
-                     min_overlap:float=0.0,feat_tokens:torch.Tensor=None,dino_lambda:float=0.0)->dict:
+                     min_overlap:float=0.0,feat_tokens:torch.Tensor=None,dino_lambda:float=0.0,
+                     labels:torch.Tensor=None)->dict:
     '''
     every stride-1 p x p patch of images (K,C,H,W), each with an additive logit bias
         w * log_prior[parent] + heatmap_lambda * standardized heat score
@@ -126,8 +144,10 @@ def build_patch_bank(images:torch.Tensor,p:int,log_prior:torch.Tensor=None,w:flo
     text heatmap calls irrelevant still have to be available: every output region snaps to some patch, so a bank
     of only relevant patches tiles them everywhere)
     feat_tokens: (K,D,g,g) DINO token grids of the images, for dino_lambda's query-dependent term (patch_denoise)
+    labels: (K,H,W) class label maps of the images at this level; each patch takes its center pixel's
     returns {patches (M,C*p*p), bias (M,) or None, y_sq (M,), parent (M,) the image each patch comes from,
-    pos (M,) its top-left corner as y*(W-p+1)+x, n_images K, n_total, feat (M,D) or None, dino_lambda}
+    pos (M,) its top-left corner as y*(W-p+1)+x, n_images K, n_total, feat (M,D) or None, dino_lambda,
+    label (M,) or None}
     '''
     K=images.shape[0]
     patches=F.unfold(images,p).transpose(1,2)
@@ -143,6 +163,7 @@ def build_patch_bank(images:torch.Tensor,p:int,log_prior:torch.Tensor=None,w:flo
         score=token_to_patches(heat.to(patches),size,p).flatten()
         score=(score-score.mean())/score.std().clamp_min(1e-8)
         bias=heatmap_lambda*score if bias is None else bias+heatmap_lambda*score
+    label=None if labels is None else center_labels(labels.to(patches.device),p).flatten()
     feat=None
     if feat_tokens is not None and dino_lambda!=0:
         feat=patch_features(feat_tokens.to(patches),size,p).reshape(K*L,-1)
@@ -165,16 +186,19 @@ def build_patch_bank(images:torch.Tensor,p:int,log_prior:torch.Tensor=None,w:flo
         pos=pos[idx]
         bias=None if bias is None else bias[idx]
         feat=None if feat is None else feat[idx]
+        label=None if label is None else label[idx]
     return {"patches":patches,"bias":bias,"y_sq":patches.pow(2).sum(-1),"parent":parent,"pos":pos,"n_images":K,"n_total":K*L,
-            "feat":feat,"dino_lambda":dino_lambda}
+            "feat":feat,"dino_lambda":dino_lambda,"label":label}
 
 
 def patch_denoise(q:torch.Tensor,bank:dict,t:float,max_elements:int=2**27,return_attribution:bool=False,
-                  topk:int=8,q_feat:torch.Tensor=None):
+                  topk:int=8,q_feat:torch.Tensor=None,q_label:torch.Tensor=None,q_exclude:torch.Tensor=None):
     '''
     closed-form denoiser over the patch bank: softmax_j( -||q - t y_j||^2 / (2(1-t)^2) + bias_j ) weighted mean
     of the clean patches y_j (the clean estimate, not t*y), in query chunks of at most max_elements logits;
     q_feat: (Q,D) unit query descriptors, adding dino_lambda * <q_feat, feat_j> to the logits (a bank with feat)
+    q_label: (Q,) query classes: only bank patches of the same class (a bank with label), or all of them where
+    the bank has none; q_exclude: (Q,) a patch image (local index, -1 none) each query may not use
     q: (Q,P) noisy patches -> (Q,P); return_attribution also returns {mass (Q,K): the softmax mass on each patch
     image, top_weight/top_index (Q,topk): the largest softmax weights and their bank patches}
     '''
@@ -192,6 +216,12 @@ def patch_denoise(q:torch.Tensor,bank:dict,t:float,max_elements:int=2**27,return
             logits=logits+bias
         if q_feat is not None and bank.get("feat") is not None:
             logits=logits+bank["dino_lambda"]*(q_feat[i:i+chunk]@bank["feat"].T)
+        if q_exclude is not None or (q_label is not None and bank.get("label") is not None):
+            allowed=torch.ones_like(logits,dtype=torch.bool) if q_exclude is None else q_exclude[i:i+chunk,None]!=bank["parent"]
+            if q_label is not None and bank.get("label") is not None:
+                same=allowed&(q_label[i:i+chunk,None]==bank["label"])
+                allowed=torch.where(same.any(1,keepdim=True),same,allowed)
+            logits=logits.masked_fill(~allowed,-math.inf)
         weights=torch.softmax(logits,dim=-1)
         out[i:i+chunk]=weights@Y
         if return_attribution:
@@ -249,10 +279,12 @@ def pixel_sources(top_weight:torch.Tensor,top_index:torch.Tensor,bank:dict,size:
 
 
 def image_denoise(z:torch.Tensor,bank:dict,t:float,p:int,window:torch.Tensor,max_elements:int=2**27,
-                  return_attribution:bool=False,topk:int=8,n_sources:int=4,q_feat:torch.Tensor=None):
+                  return_attribution:bool=False,topk:int=8,n_sources:int=4,q_feat:torch.Tensor=None,
+                  q_label:torch.Tensor=None,q_exclude:torch.Tensor=None):
     '''
     z: (B,C,H,W) -> clean estimate (B,C,H,W): denoise every stride-1 patch, then fold the estimates back as a
-    window-weighted average over the patches covering each pixel; q_feat: (B,L,D) query descriptors or None
+    window-weighted average over the patches covering each pixel; q_feat: (B,L,D) query descriptors, q_label:
+    (B,L) query classes, q_exclude: (B,) the patch image each sample may not use, or None
     return_attribution also returns {maps (B,K,H,W): each pixel's exact share from each patch image, the same
     window-weighted fold of the patches' softmax mass per image (sums to 1 over K at every pixel); sources: each
     pixel's top n_sources source pixels (pixel_sources), stacked over B}
@@ -261,7 +293,9 @@ def image_denoise(z:torch.Tensor,bank:dict,t:float,p:int,window:torch.Tensor,max
     q=F.unfold(z,p).transpose(1,2)
     L=q.shape[1]
     est=patch_denoise(q.reshape(B*L,-1),bank,t,max_elements,return_attribution,topk,
-                      None if q_feat is None else q_feat.reshape(B*L,-1))
+                      None if q_feat is None else q_feat.reshape(B*L,-1),
+                      None if q_label is None else q_label.reshape(B*L),
+                      None if q_exclude is None else q_exclude.repeat_interleave(L))
     if return_attribution:
         est,attr=est
         mass=attr["mass"]
@@ -295,12 +329,14 @@ def blend(fine:torch.Tensor,coarser:torch.Tensor)->torch.Tensor:
 @torch.no_grad()
 def sample_level(n:int,bank:dict,shape:tuple,p:int,coarser:torch.Tensor,steps:int=10,rho:float=0.2,eta:float=0.0,
                  generator:torch.Generator=None,max_elements:int=2**27,return_attribution:bool=False,
-                 topk:int=8,n_sources:int=4,q_feat:torch.Tensor=None):
+                 topk:int=8,n_sources:int=4,q_feat:torch.Tensor=None,q_label:torch.Tensor=None,
+                 q_exclude:torch.Tensor=None):
     '''
     one patch level from pure noise, DDIM-style (eta=0 deterministic, eta=1 fresh noise every step), with the
     noise estimated before the blend and no blend on the last step (as in efficient-SID's uncond sampler)
-    shape: (C,H,W) of this level, coarser: (n,C,h,w) finished level below -> (n,C,H,W); q_feat: (n,L,D) query
-    descriptors for a bank with DINO features (the same at every step: they come from coarser)
+    shape: (C,H,W) of this level, coarser: (n,C,h,w) finished level below, or None (the coarsest level: no
+    blend) -> (n,C,H,W); q_feat: (n,L,D) query descriptors for a bank with DINO features (the same at every step:
+    they come from coarser), q_label/q_exclude: image_denoise's
     the unblended last step makes the output exactly the patch fold, so return_attribution also returns its
     attribution (image_denoise)
     '''
@@ -311,13 +347,14 @@ def sample_level(n:int,bank:dict,shape:tuple,p:int,coarser:torch.Tensor,steps:in
     maps=None
     for t,t_next in zip(ts[:-1],ts[1:]):
         if t_next>=1.0:
-            z=image_denoise(z,bank,t,p,window,max_elements,return_attribution,topk,n_sources,q_feat)
+            z=image_denoise(z,bank,t,p,window,max_elements,return_attribution,topk,n_sources,q_feat,q_label,q_exclude)
             if return_attribution:
                 z,maps=z
             break
-        x_hat=image_denoise(z,bank,t,p,window,max_elements,q_feat=q_feat)
+        x_hat=image_denoise(z,bank,t,p,window,max_elements,q_feat=q_feat,q_label=q_label,q_exclude=q_exclude)
         eps=(z-t*x_hat)/(1-t)
-        x_hat=blend(x_hat,coarser)
+        if coarser is not None:
+            x_hat=blend(x_hat,coarser)
         noise_scale=1-t_next
         if eta>0:
             fresh=torch.randn(z.shape,generator=generator,device=device)
@@ -330,21 +367,24 @@ def sample_level(n:int,bank:dict,shape:tuple,p:int,coarser:torch.Tensor,steps:in
 def build_pyramid_banks(images:torch.Tensor,coarse_size:int,p:int,log_prior:torch.Tensor=None,w:float=1.0,
                         heat:torch.Tensor=None,heatmap_lambda:float=0.0,keep:float=1.0,random_frac:float=0.0,
                         generator:torch.Generator=None,min_overlap:float=0.0,dino_tokens:list=None,
-                        dino_lambda:float=0.0)->list:
+                        dino_lambda:float=0.0,labels:torch.Tensor=None,coarsest:bool=False)->list:
     '''
     one patch bank per patch level (every level but the coarsest), finest first
     images: (K,C,H,W) the images supplying patches, heat: (K,g,g) on their CLIP token grids or None; the same
     tokens are kept at every level, each mapping to the patches that overlap it there
     dino_tokens: per patch level, finest first, (K,D,g,g) DINO token grids of the images at the next coarser
     level's resolution, or None where the level doesn't use DINO
+    labels: (K,H,W) class label maps of the images at any resolution, brought to every level (nearest)
+    coarsest: also a bank at the coarsest level, which is then patch denoising too (sample_pyramid)
     '''
     sizes=pyramid_sizes(images.shape[-2],images.shape[-1],coarse_size)
     banks=[]
-    for j,size in enumerate(sizes[:-1]):
+    for j,size in enumerate(sizes if coarsest else sizes[:-1]):
         assert min(size)>=p,f"patch_size {p} is larger than the {size[0]}x{size[1]} level"
-        feat_tokens=None if dino_tokens is None else dino_tokens[j]
+        feat_tokens=None if dino_tokens is None or j>=len(dino_tokens) else dino_tokens[j]
+        level_labels=None if labels is None else resize_labels(labels,size)
         banks.append(build_patch_bank(resize(images,size),p,log_prior,w,heat,heatmap_lambda,keep,random_frac,generator,
-                                      min_overlap,feat_tokens,dino_lambda))
+                                      min_overlap,feat_tokens,dino_lambda,level_labels))
     return banks
 
 
@@ -395,27 +435,47 @@ def anchor_layout(anchor_tokens:torch.Tensor,tokens:torch.Tensor,coarse:torch.Te
 def sample_pyramid(n:int,coarse_X:torch.Tensor,shape:tuple,banks:list,coarse_size:int,p:int,log_prior:torch.Tensor=None,
                    w:float=1.0,sigma:float=0.0,M:int=1,cfdm_steps:int=50,start_t:float=0.0,steps:int=10,rho:float=0.2,
                    eta:float=0.0,generator:torch.Generator=None,max_elements:int=2**27,return_levels:bool=False,
-                   return_attribution:bool=False,topk:int=8,n_sources:int=4,query_tokens=None,layout=None):
+                   return_attribution:bool=False,topk:int=8,n_sources:int=4,query_tokens=None,layout=None,
+                   region_labels:torch.Tensor=None,exclude_parent:torch.Tensor=None,cfdm_z0:torch.Tensor=None):
     '''
     coarse_X: (N,C*hc*wc) bank points at the coarsest level (downsample_flat), with log_prior (N,) for the CFDM
     there; sigma is the absolute CFDM smoothing; shape: (C,H,W) at full resolution; banks: build_pyramid_banks
     query_tokens: (n,C,h,w) finished level -> (n,D,g,g) DINO token grids, for the levels whose bank has feat
     layout: (coarsest level (n,C,h,w), its DINO features (n,D,g,g) or None) in place of the CFDM (anchor_layout);
     the features are the first patch level's query descriptors; attribution["layout"] is then None
+    region_labels: (n,H,W) a label map per sample at any resolution: each query patch only uses bank patches of
+    its center pixel's class; exclude_parent: (n,) a patch image each sample may not use (-1: none)
+    cfdm_z0: (n,D) the CFDM's starting point at start_t instead of a draw from the noised mixture
+    banks with one more entry than the patch levels (build_pyramid_banks(coarsest=True)) make the coarsest level
+    patch denoising from noise too, without a CFDM; attribution["layout"] is then None
     returns (n,C*H*W), with return_levels also every finished level, coarsest first, and with return_attribution
     also {"layout": (n,N) the CFDM's convex weights over coarse_X, "content": the finest level's image_denoise
     attribution (per-pixel shares of the K patch images and top source pixels), or None without patch levels}
     '''
     C,H,W=shape
     sizes=pyramid_sizes(H,W,coarse_size)
-    assert len(banks)==len(sizes)-1,f"{len(banks)} banks for {len(sizes)} levels"
+    patch_coarsest=len(banks)==len(sizes)
+    assert patch_coarsest or len(banks)==len(sizes)-1,f"{len(banks)} banks for {len(sizes)} levels"
     attribution={"layout":None,"content":None}
-    if layout is not None:
+
+    def labels_at(size):
+        return None if region_labels is None else center_labels(resize_labels(region_labels,size),p)
+
+    if patch_coarsest:
+        layout_feat=None
+        # no patch levels above it: this level is the output, and its attribution is the content
+        only=len(banks)==1
+        x=sample_level(n,banks[-1],(C,*sizes[-1]),p,None,steps,rho,eta,generator,max_elements,
+                       return_attribution and only,topk,n_sources,q_label=labels_at(sizes[-1]),q_exclude=exclude_parent)
+        if return_attribution and only:
+            x,attribution["content"]=x
+        banks=banks[:-1]
+    elif layout is not None:
         x,layout_feat=layout
     else:
         layout_feat=None
         x=sample(n,coarse_X,log_prior,w=w,sigma=sigma,M=M,steps=cfdm_steps,start_t=start_t,generator=generator,
-                 return_weights=return_attribution)
+                 return_weights=return_attribution,z0=cfdm_z0)
         if return_attribution:
             x,attribution["layout"]=x
     x=x.reshape(n,C,*sizes[-1])
@@ -429,7 +489,7 @@ def sample_pyramid(n:int,coarse_X:torch.Tensor,shape:tuple,banks:list,coarse_siz
             assert query_tokens is not None,"a bank with DINO features needs query_tokens"
             q_feat=patch_features(query_tokens(x),size,p)
         x=sample_level(n,bank,(C,*size),p,x,steps,rho,eta,generator,max_elements,return_attribution and finest,
-                       topk,n_sources,q_feat)
+                       topk,n_sources,q_feat,labels_at(size),exclude_parent)
         if return_attribution and finest:
             x,attribution["content"]=x
         levels.append(x)

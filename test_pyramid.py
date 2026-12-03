@@ -2,7 +2,7 @@ import torch
 import torch.nn.functional as F
 import pytest
 from pyramid import (pyramid_sizes,downsample_flat,gaussian_window,token_overlap,token_to_patches,build_patch_bank,patch_denoise,
-                     image_denoise,blend,build_pyramid_banks,sample_pyramid,resize,patch_features,anchor_layout)
+                     image_denoise,blend,build_pyramid_banks,sample_pyramid,resize,patch_features,anchor_layout,center_labels)
 
 
 @pytest.fixture
@@ -295,3 +295,49 @@ def test_sample_pyramid_from_anchor_layout(images):
                                    return_attribution=True,query_tokens=grid,layout=(layout,feat))
     assert torch.equal(levels[0],layout) and out.shape==(2,3*16*16)
     assert attr["layout"] is None and torch.allclose(attr["content"]["maps"].sum(1),torch.ones(2,16,16),atol=1e-5)
+
+
+def test_center_labels_and_bank_labels(images):
+    x,g=images
+    labels=torch.arange(16*16).reshape(1,16,16).expand(4,-1,-1)
+    c=center_labels(labels,5)
+    # patch (y,x) is centered on pixel (y+2,x+2)
+    assert c.shape==(4,144) and c[0,0]==2*16+2 and c[0,13]==3*16+3
+    bank=build_patch_bank(x,5,labels=labels)
+    assert torch.equal(bank["label"],c.flatten())
+
+
+def test_region_restriction_and_anchor_exclusion(images):
+    # top half class 0, bottom half class 1 in every image; queries of class 1 take mass only from class-1 patches,
+    # never from the excluded image, and a class no bank patch has falls back to every allowed patch
+    x,g=images
+    labels=torch.zeros(4,16,16,dtype=torch.long)
+    labels[:,8:]=1
+    bank=build_patch_bank(x,5,labels=labels)
+    q=torch.randn(6,75,generator=g)
+    q_label=torch.tensor([1,1,1,0,7,7])
+    q_exclude=torch.tensor([2,-1,0,2,2,-1])
+    # attribution keeps each query's top patches: with topk = every patch, their weights are the full softmax
+    M=bank["patches"].shape[0]
+    _,attr=patch_denoise(q,bank,0.3,return_attribution=True,topk=M,q_label=q_label,q_exclude=q_exclude)
+    w=torch.zeros(6,M).scatter_(1,attr["top_index"],attr["top_weight"])
+    same=q_label[:,None]==bank["label"][None]
+    assert (w[:4][~same[:4]]==0).all() and torch.allclose(w.sum(1),torch.ones(6),atol=1e-5)
+    assert torch.allclose(attr["mass"][[0,3,4],2],torch.zeros(3)) and attr["mass"][2,0]==0
+    assert (w[5]>0).all()
+
+
+def test_sample_pyramid_patch_coarsest_with_regions(images):
+    # no CFDM: the coarsest level is patch denoising too; the excluded image has no share anywhere
+    x,g=images
+    labels=torch.zeros(4,16,16,dtype=torch.long)
+    labels[:,:,8:]=1
+    banks=build_pyramid_banks(x,8,5,labels=labels,coarsest=True)
+    assert len(banks)==2 and banks[1]["patches"].shape[0]==4*(8-5+1)**2
+    out,levels,attr=sample_pyramid(3,None,(3,16,16),banks,8,5,steps=10,generator=g,return_levels=True,
+                                   return_attribution=True,region_labels=labels[:3],exclude_parent=torch.tensor([0,1,2]))
+    assert out.shape==(3,3*16*16) and [tuple(l.shape) for l in levels]==[(3,3,8,8),(3,3,16,16)]
+    assert attr["layout"] is None
+    maps=attr["content"]["maps"]
+    assert torch.allclose(maps.sum(1),torch.ones(3,16,16),atol=1e-5)
+    assert all((maps[i,i]==0).all() for i in range(3))
