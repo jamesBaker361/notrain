@@ -149,7 +149,9 @@ def main(args):
     if os.path.exists(state_path):
         with open(state_path) as f:
             saved=json.load(f)
-        assert {k:v for k,v in saved["args"].items() if k!="restart"}=={k:v for k,v in run_args.items() if k!="restart"},\
+        # options added to sample.py since the save, left at their defaults, don't change the run
+        added={k for k in run_args if k not in saved["args"] and run_args[k]==parser.get_default(k)}
+        assert {k:v for k,v in saved["args"].items() if k!="restart"}=={k:v for k,v in run_args.items() if k not in added|{"restart"}},\
             f"{progress_dir} is from a run with other arguments: rerun with --restart to discard it"
         state=saved
         print(f"resuming from {progress_dir}: prompts done {state['grids_done']}, ceiling done {state['ceiling_done']}, "
