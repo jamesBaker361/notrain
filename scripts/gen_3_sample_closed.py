@@ -12,7 +12,7 @@ for name in selected_settings():
     if cfg.get("ls",True):
         runs["ls"]="--method ls --top_k 1000 --steps 10"
     if cfg.get("cfdm",True):
-        runs["cfdm"]=f"--method cfdm {cfdm_flags}"
+        runs["cfdm"]=f"--method cfdm {cfdm_flags} {cfg.get('cfdm_extra','')}"
     runs["cfdm_upsample"]=f"--method pyramid --pyramid_upsample {cfdm_flags} {cfg.get('pyramid','')}"
     # later flags win, so the sweep's override the setting's pyramid geometry
     for variant,flags in {**pyramid_variants,**pyramid_sweep(cfg)}.items():

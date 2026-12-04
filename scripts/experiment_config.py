@@ -95,6 +95,9 @@ SETTINGS["imagenet_flux2"]={
     "embed":"--dataset benjamin-paine/imagenet-1k-256x256 --data_files 'data/validation-*.parquet' --shuffle --limit 50000 --holdout 2000 --space flux2 --resolution 256 --mixed_precision bf16",
     "prompts":"prompts/imagenet.txt",
     "tokens":"banks/imagenet_tokens.pt",
+    # the 6.3GB bank is over sample.py's 4GB CPU-memory threshold, but whole-bank cfdm needs it on the GPU (24GB+ on
+    # the heavy nodes)
+    "cfdm_extra":"--bank_device cuda",
 }
 # CelebAMask-HQ face-part label maps in the CelebA-HQ banks' row order (masks.py), for the pyramid's --regions;
 # one file for the four CelebA-HQ settings, which hold the same images
