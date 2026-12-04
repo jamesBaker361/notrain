@@ -143,6 +143,12 @@ def pyramid_sweep(cfg:dict)->dict:
         # the layout from one anchor CLIP match rebuilt from its DINO-token neighbors (--layout anchor) instead of
         # the CFDM, alone and followed by DINO-guided levels
         runs.update({"pyramid_anchor":"--layout anchor","pyramid_anchor_dino10":"--layout anchor --dino_lambda 10"})
+        # its knobs one at a time around the defaults (k 8, radius 2, tau 0.05): fewer/more neighbor tokens averaged
+        # (k 1 is each token's single best match), neighbors only from the same cell or from further away, and a
+        # sharper/flatter softmax over their cosines
+        runs.update({f"pyramid_anchor_k{k}":f"--layout anchor --anchor_k {k}" for k in [1,4,32]})
+        runs.update({f"pyramid_anchor_r{r}":f"--layout anchor --anchor_radius {r}" for r in [0,1,4]})
+        runs.update({f"pyramid_anchor_tau{t}":f"--layout anchor --anchor_tau {t}" for t in [0.01,0.2]})
         # face-part regions (--regions): an anchor's CelebAMask-HQ mask, every patch matched only to patches of
         # its own part (not the anchor's), with the CFDM started from the anchor, or with no CFDM at all
         if cfg.get("masks") and os.path.exists(cfg["masks"]):
