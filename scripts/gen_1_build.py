@@ -1,4 +1,5 @@
-# stage 1: embed -> (BLIP captions) -> CLIP token embeddings (clip_tokens.py, for the pyramid's heatmaps): only the
+# stage 1: embed -> (BLIP captions) -> CLIP token embeddings (clip_tokens.py, for the pyramid's heatmaps) -> BLIP
+# captions of the held-out images (caption.py --test, the prompts of the *_t2i runs): only the
 # next missing step is submitted (caption.py rewrites the bank, so nothing else may read it meanwhile); re-run once
 # those jobs are done to submit the step after, until every setting reports "already built"
 # (jobs still queued or running aren't detected: don't re-run until they're done)
@@ -25,5 +26,8 @@ for name in selected_settings():
         tokens_queued.add(cfg["tokens"])
         log=os.path.basename(cfg["tokens"])[:-3]
         print(sbatch("tokens_"+name,"tokens/"+log,f"clip_tokens.py --bank {bank} --save_path {cfg['tokens']}"))
+    elif os.path.exists(cfg["tokens"]) and not has_captions(bank,"captions_test"):
+        # rewrites the bank too: no sampling job may start on it meanwhile
+        print(sbatch("caption_test_"+name,"caption/"+name+"_test",f"caption.py --bank {bank} --test {cfg.get('caption','')}"))
     elif os.path.exists(cfg["tokens"]):
-        print(f"# {name}: bank, captions and CLIP tokens already built",file=sys.stderr)
+        print(f"# {name}: bank, captions, CLIP tokens and held-out captions already built",file=sys.stderr)

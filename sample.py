@@ -13,6 +13,8 @@ each output row is: [top CLIP-retrieved training image | samples...] for one (pr
 --method ls: Kamb & Ganguli's local score machine over the top-k matches (els.py)
 --method pyramid --pyramid_upsample: the ablation without patch levels (the CFDM layout, bicubic-upsampled)
 the closed-form samplers live in samplers.py, shared with attribution.py
+--test_captions N: the prompts are the BLIP captions of the first N held-out images (caption.py --test), one FID
+sample each, so the "_test" and "_real" references are exactly the images the prompts describe (text-to-image FID)
 with --fid_samples, a latent bank's samples are also scored against the real held-out images ("_real"), and every
 run records the FID "ceiling": decoded training images scored like samples (an autoencoder's reconstruction limit
 in latent spaces, the finite-sample floor in pixel space)
@@ -38,6 +40,8 @@ parser.add_argument("--bank",type=str,default="banks/celeb_vae_256.pt")
 parser.add_argument("--prompt_file",type=str,default="prompts/faces.txt",help="one prompt per line; blank lines are skipped")
 parser.add_argument("--prompts",type=str,nargs="+",default=None,help="overrides --prompt_file")
 parser.add_argument("--n_per_prompt",type=int,default=8)
+parser.add_argument("--test_captions",type=int,default=0,help="if > 0, prompt with the captions of this many held-out images (caption.py --test), one FID sample each; needs --fid_samples and --fid_ref_size equal to it")
+parser.add_argument("--grid_prompts",type=int,default=0,help="only the first this-many prompts get a grid and per-prompt metrics (0 = all)")
 parser.add_argument("--w",type=float,nargs="+",default=[0.0,1.0,4.0],help="text guidance weights to sweep; 0=unconditional, 1=exact conditional")
 parser.add_argument("--method",type=str,default="cfdm",choices=METHODS+["net"],help="cfdm: smoothed CFDM at full resolution; pyramid: CFDM at --coarse_size, then closed-form patch levels; net: a trained diffusion model (--model); retrieval: training images drawn from the prompt's top-k CLIP matches; ls: the local score machine (samplers.py)")
 parser.add_argument("--model",type=str,default="",help="--method net: 'pretrained:<repo>' (e.g. pretrained:google/ddpm-cifar10-32, as-is), a finetune.py path prefix (cross-attention models use the prompt with w as the CFG scale), or an --unconditional train.py prefix")
@@ -75,23 +79,31 @@ def main(args):
     shape=bank["shape"]
     print(f"bank {args.bank}: X {tuple(X.shape)} T {tuple(T.shape)} space {bank['space']} shape {shape}")
 
-    if args.prompts is not None:
+    if args.test_captions>0:
+        assert "captions_test" in bank,"--test_captions needs the held-out images' captions: caption.py --test"
+        prompts=bank["captions_test"][:args.test_captions]
+        # one sample per caption, scored against the very images captioned (X_test and the real images, in order)
+        assert args.fid_samples==len(prompts)==args.fid_ref_size,\
+            f"--test_captions {args.test_captions}: --fid_samples and --fid_ref_size must both be {len(prompts)}"
+    elif args.prompts is not None:
         prompts=args.prompts
     else:
         with open(args.prompt_file,"r") as file:
             prompts=[line.strip() for line in file if line.strip()]
-    print("prompts",prompts)
+    print(f"{len(prompts)} prompts",prompts[:20])
 
     if not args.no_wandb:
         wandb.init(project=args.project_name,config=vars(args))
 
     clip_model,clip_processor=load_clip(bank["clip_model"],device)
     vae=load_bank_vae(bank,device)
-    text_embeds=encode_texts_clip(clip_model,clip_processor,prompts,device)
+    # in chunks: --test_captions gives thousands of prompts
+    encode=lambda model,processor:torch.cat([encode_texts_clip(model,processor,prompts[i:i+256],device) for i in range(0,len(prompts),256)])
+    text_embeds=encode(clip_model,clip_processor)
     log_priors=text_log_prior(text_embeds,T,bank["logit_scale"])
     if args.eval_clip_model:
         eval_model,eval_processor=load_clip(args.eval_clip_model,device)
-        eval_text_embeds=encode_texts_clip(eval_model,eval_processor,prompts,device)
+        eval_text_embeds=encode(eval_model,eval_processor)
     else:
         eval_model,eval_processor,eval_text_embeds=clip_model,clip_processor,text_embeds
 
@@ -164,7 +176,7 @@ def main(args):
         os.replace(state_path+".tmp",state_path)
 
     results=state["results"]
-    for p,prompt in enumerate(prompts):
+    for p,prompt in enumerate(prompts[:args.grid_prompts or None]):
         name=re.sub(r"[^A-Za-z0-9]+","_",prompt).strip("_")[:60]
         if p in state["grids_done"]:
             continue
