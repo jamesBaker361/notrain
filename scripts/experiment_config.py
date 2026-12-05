@@ -50,6 +50,12 @@ SETTINGS={
         "nets":["ft","scratch"],
         # plain pyramid sweep against the 7x7 default (pyramid_sweep)
         "patch_sweep":[3,5,11,15],
+        # why the CFDM beats the anchor layout here but not in FLUX.2 space: 7x7 pixel patches (3 channels) are too
+        # small to stay consistent (the plain pyramid goes from 104 FID at p7 to 53 at p15; FLUX.2's 5x5 latent patches
+        # are 16% of the side, p11 here), and DINO sees 64px images upsampled to 224 (radius 0 helps here, hurts there):
+        # the anchor with scale-matched patches, and with DINO nearer the images' own resolution
+        "anchor_extra":{"p11":"--patch_size 11","p15":"--patch_size 15",
+                        "r0_tau0.01_p15":"--anchor_radius 0 --anchor_tau 0.01 --patch_size 15","g112":"--dino_guide_size 112"},
         # coarsest level (the CFDM's) against 16: 4 leaves an 8x8 first patch level, 32 a single patch level at 64
         "coarse_sweep":[4,8,32],
     },
@@ -82,7 +88,12 @@ SETTINGS={
         "train_script":"runpygpu_chip_heavy.sh",
         # the FLUX.2 VAE decode runs out of memory on the 10.5GB GPUs (the g20 nodes mix those with 24GB ones)
         "sample_script":"runpygpu_chip_heavy.sh",
-        "nets":["scratch"],
+        # "scratch" (the LDM schedule as-is) gets global colour and exposure wrong; "shift" is the same net with the
+        # schedule shifted for the 8x bigger latent (pretrained.py) and the pix64 nets' budget, and is the
+        # agreement target
+        "nets":["scratch","shift"],
+        "train_shift":"--batch_size 64 --gradient_checkpointing --max_steps 100000",
+        "target":"shift",
         # 32x32 latents: CFDM at 8x8, 5x5 patches at 16 and 32
         "pyramid":"--coarse_size 8 --patch_size 5",
         "patch_sweep":[3,7,9],
@@ -95,6 +106,7 @@ SETTINGS["imagenet_flux2"]={
     "embed":"--dataset benjamin-paine/imagenet-1k-256x256 --data_files 'data/validation-*.parquet' --shuffle --limit 50000 --holdout 2000 --space flux2 --resolution 256 --mixed_precision bf16",
     "prompts":"prompts/imagenet.txt",
     "tokens":"banks/imagenet_tokens.pt",
+    "nets":["shift"],
     # the 6.3GB bank is over sample.py's 4GB CPU-memory threshold, but whole-bank cfdm needs it on the GPU (24GB+ on
     # the heavy nodes)
     "cfdm_extra":"--bank_device cuda",
@@ -107,6 +119,11 @@ for name,cfg in SETTINGS.items():
     cfg.setdefault("tokens",TOKENS)
     cfg["masks"]=MASKS if name.startswith("celebahq") else None
     cfg["blip"]=True
+# text-to-image runs (*_t2i): the captions of the 2000 held-out images as prompts, one sample each, so FID is against
+# the images the prompts describe (sample.py --test_captions; held-out captions from caption.py --test); w=0 ignores
+# the prompt, so only w 1 and 4; grids for the first 8 captions. For these closed-form runs and every net
+t2i_flags="--test_captions 2000 --grid_prompts 8 --w 1 4"
+t2i_runs=["retrieval","ls","cfdm","pyramid","pyramid_anchor","pyramid_anchor_r0_tau0.01"]
 # CLIP score uses a different CLIP than the one conditioning the samplers (the bank's ViT-L/14)
 # 2000 samples (FID is biased upward at small N; fid_std is its bootstrap std), and a text-alignment score from
 # outside the CLIP family (BLIP image-text matching)
@@ -151,6 +168,7 @@ def pyramid_sweep(cfg:dict)->dict:
         runs.update({f"pyramid_anchor_tau{t}":f"--layout anchor --anchor_tau {t}" for t in [0.01,0.2]})
         # the two that helped most on pix64 (same-cell neighbors, a near-argmax softmax), together
         runs["pyramid_anchor_r0_tau0.01"]="--layout anchor --anchor_radius 0 --anchor_tau 0.01"
+        runs.update({f"pyramid_anchor_{label}":f"--layout anchor {flags}" for label,flags in cfg.get("anchor_extra",{}).items()})
         # face-part regions (--regions): an anchor's CelebAMask-HQ mask, every patch matched only to patches of
         # its own part (not the anchor's), with the CFDM started from the anchor, or with no CFDM at all
         if cfg.get("masks") and os.path.exists(cfg["masks"]):
@@ -160,7 +178,10 @@ def pyramid_sweep(cfg:dict)->dict:
 
 
 # fine-tuning starts from the checkpoint (lower lr); scratch training from random init
-train_flags={"ft":"--init pretrained --cross_attention --lr 2e-5","scratch":"--init scratch --cross_attention --lr 1e-4"}
+# and "shift": scratch with the noise schedule shifted (s=3, SD3's value and about sqrt of the 8x more latent values
+# than the 4x32x32 latents the LDM schedule suits)
+train_flags={"ft":"--init pretrained --cross_attention --lr 2e-5","scratch":"--init scratch --cross_attention --lr 1e-4",
+             "shift":"--init scratch --cross_attention --lr 1e-4 --schedule_shift 3"}
 
 
 def finished(run_dir:str,result:str="metrics.json")->bool:
@@ -168,17 +189,19 @@ def finished(run_dir:str,result:str="metrics.json")->bool:
     return os.path.exists(os.path.join(run_dir,result))
 
 
-def has_captions(bank:str):
+def has_captions(bank:str,key:str="captions"):
     '''
-    whether a bank file already has caption.py's captions, without loading it (pixel banks are >10GB): the pickle
-    inside torch.save's zip names every dict key; None if the file can't be read (e.g. still being written)
+    whether a bank file already has caption.py's captions (key "captions_test": the held-out images', caption.py
+    --test), without loading it (pixel banks are >10GB): the pickle inside torch.save's zip names every dict key;
+    None if the file can't be read (e.g. still being written)
     '''
     try:
         with zipfile.ZipFile(bank) as z:
             pkl=next(n for n in z.namelist() if n.endswith("data.pkl"))
             data=z.read(pkl)
-        # the exact string "captions" (protocol 2 BINUNICODE, or SHORT_BINUNICODE in newer protocols)
-        return b"X\x08\x00\x00\x00captions" in data or b"\x8c\x08captions" in data
+        # the exact key string, length-prefixed (protocol 2 BINUNICODE, or SHORT_BINUNICODE in newer protocols)
+        k=key.encode()
+        return b"X"+len(k).to_bytes(4,"little")+k in data or b"\x8c"+bytes([len(k)])+k in data
     except (zipfile.BadZipFile,StopIteration,OSError):
         return None
 
@@ -202,7 +225,8 @@ def setting(name:str)->dict:
     and (SHARPEN=1) the *_sharp run suffix and unsharp-mask flags
     '''
     cfg=dict(SETTINGS[name])
-    nets={"pretrained":f"pretrained:{cfg['base']}","ft":f"weights/{name}_ft/ema","scratch":f"weights/{name}_scratch/ema"}
+    nets={"pretrained":f"pretrained:{cfg['base']}","ft":f"weights/{name}_ft/ema","scratch":f"weights/{name}_scratch/ema",
+          "shift":f"weights/{name}_shift/ema"}
     size=f"--sample_size {cfg['sample_size']}" if cfg.get("sample_size") else ""
     if cfg.get("channels"):
         size+=f" --channels {cfg['channels']}"
