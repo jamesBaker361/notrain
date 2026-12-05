@@ -11,6 +11,12 @@ sample changes (more = the ranking found the images the sample depends on). Rank
                                         CLIP, distance in bank space): the usual post-hoc attribution
     random                              k random images among the prompt's top-k CLIP matches
 "none" regenerates on the full bank: its change should be 0 (the counterfactuals share the original's noise)
+collage statistics per sample (collage_stats), how much of it is transplanted from single training images:
+    top_share, effective_sources (exp entropy of the content shares), sources_90 (images covering 90% of the pixels)
+    largest_copy        pyramid only: the largest 4-connected region of output pixels whose dominant source pixel
+                        (weight >= 0.5) is the same image at the same offset, i.e. a piece copied intact, as a
+                        fraction of the image (1 for retrieval)
+    largest_same_image  the same region allowing any offset (pieces of one image, possibly rearranged)
 writes attribution.json (every record), summary.md (mean and standard error per ranking and k, and how often
 ours beats each baseline on the same sample) and, for the first --n_show samples per prompt, figure rows:
     sample | top-source mosaic (each pixel from its top source pixel) | provenance (each pixel coloured by its
@@ -23,6 +29,7 @@ import time
 import argparse
 import numpy as np
 import torch
+from scipy import ndimage
 from experiment_helpers.gpu_details import print_details
 from experiment_helpers.image_helpers import concat_images_horizontally,concat_images_vertically
 from cfdm import text_log_prior
@@ -34,7 +41,7 @@ parser=argparse.ArgumentParser()
 parser.add_argument("--bank",type=str,default="banks/celebahq_pix64.pt")
 parser.add_argument("--prompt_file",type=str,default="prompts/celeb.txt")
 parser.add_argument("--prompts",type=str,nargs="+",default=None,help="overrides --prompt_file")
-parser.add_argument("--method",type=str,default="pyramid",choices=["retrieval","cfdm","pyramid"])
+parser.add_argument("--method",type=str,default="pyramid",choices=["retrieval","cfdm","pyramid"],help="pyramid: also with --layout anchor (add_sampler_args)")
 parser.add_argument("--w",type=float,default=1.0,help="text guidance weight (> 0: the prompt's top matches)")
 parser.add_argument("--n_per_prompt",type=int,default=8)
 parser.add_argument("--ks",type=int,nargs="+",default=[1,5,20],help="images deleted per counterfactual")
@@ -47,6 +54,39 @@ add_sampler_args(parser)
 
 # provenance colours for the top-5 source images; everything else grey
 PALETTE=torch.tensor([[0.90,0.10,0.10],[0.10,0.45,0.90],[0.10,0.70,0.20],[0.95,0.65,0.05],[0.60,0.20,0.80]])
+
+
+def largest_region(key:np.ndarray,mask:np.ndarray)->int:
+    # the most pixels in one 4-connected region of equal key among the masked pixels
+    best=0
+    for k in np.unique(key[mask]):
+        labels,n=ndimage.label(mask&(key==k))
+        if n:
+            best=max(best,int(np.bincount(labels.ravel())[1:].max()))
+    return best
+
+
+def collage_stats(attr:dict,method:str)->dict:
+    # how much of one sample comes from single training images (module docstring)
+    content=attr["content"][0].double()
+    content=content/content.sum()
+    nz=content[content>0]
+    shares=torch.sort(content,descending=True).values
+    out={"top_share":float(shares[0]),"effective_sources":float(torch.exp(-(nz*nz.log()).sum())),
+         "sources_90":int((torch.cumsum(shares,0)<0.9-1e-9).sum())+1}
+    if method=="retrieval":
+        out.update({"largest_copy":1.0,"largest_same_image":1.0})
+    elif "sources" in attr:
+        s=attr["sources"]
+        img,ys,xs,wt=(s[k][0,:,:,0].numpy() for k in ["image","y","x","weight"])
+        H,W=img.shape
+        oy,ox=np.mgrid[0:H,0:W]
+        mask=(img>=0)&(wt>=0.5)
+        # same image at the same offset: one key per (image, dy, dx)
+        offset=((ys-oy)+H)*(2*W+1)+(xs-ox)+W
+        out["largest_copy"]=largest_region(img.astype(np.int64)*(2*H+1)*(2*W+1)+offset,mask)/(H*W)
+        out["largest_same_image"]=largest_region(img.astype(np.int64),mask)/(H*W)
+    return out
 
 
 def main(args):
@@ -127,6 +167,7 @@ def main(args):
         return concat_images_horizontally(to_pil(torch.cat(tiles)))
 
     records=[]
+    collage=[]
     rows=[]
     saved={}
     start=time.time()
@@ -137,6 +178,7 @@ def main(args):
             pixels=bank_to_pixels(bank,out,vae)
             scores=rank_scores(p,out,pixels,attr,seed)
             base={"prompt":prompt,"sample":i}
+            collage.append({**base,**collage_stats(attr,args.method)})
             # the full bank again: shares the original's noise, so this must not change anything
             cf=sampler.generate(p,args.w,1,seed=seed)[0]
             records.append({**base,"ranking":"none","k":0,**change(out,pixels,cf,bank_to_pixels(bank,cf,vae))})
@@ -157,16 +199,17 @@ def main(args):
     if rows:
         concat_images_vertically(rows).save(os.path.join(args.output_dir,"attribution.png"))
     torch.save(saved,os.path.join(args.output_dir,"attribution_maps.pt"))
-    summary=summarize(records,args)
+    summary=summarize(records,args,collage)
     with open(os.path.join(args.output_dir,"attribution.json"),"w") as f:
-        json.dump({"args":vars(args),"prompts":prompts,"records":records,"summary":summary},f,indent=4)
+        json.dump({"args":vars(args),"prompts":prompts,"records":records,"collage":collage,"summary":summary},f,indent=4)
     print(f"saved to {args.output_dir}")
 
 
-def summarize(records:list,args)->dict:
+def summarize(records:list,args,collage:list=())->dict:
     '''
     mean and standard error of each change metric per (ranking, k), and for each baseline the fraction of samples
-    where deleting our top-k changes the sample more (LPIPS, or l2 without it) than deleting the baseline's
+    where deleting our top-k changes the sample more (LPIPS, or l2 without it) than deleting the baseline's; and the
+    collage statistics' mean, standard error and max over samples
     '''
     metric="lpips" if records and "lpips" in records[0] else "l2"
     keys=["l2","lpips","dino_sim","content_removed","layout_removed"]
@@ -195,10 +238,17 @@ def summarize(records:list,args)->dict:
         lines.append(f"| {name} | "+" | ".join(f"{e[m]:.4f} ± {e[m+'_se']:.4f}" if m in e else "-" for m in keys)+" |")
     lines+=["",f"fraction of samples where deleting our top-k changes the sample more ({metric}):",""]
     lines+=[f"- {name}: {v:.3f}" for name,v in wins.items()]
+    stats={}
+    for m in [m for m in (collage[0] if collage else {}) if m not in ["prompt","sample"]]:
+        vals=np.array([c[m] for c in collage],dtype=float)
+        stats[m]={"mean":float(vals.mean()),"se":float(vals.std(ddof=1)/np.sqrt(len(vals))) if len(vals)>1 else 0.0,"max":float(vals.max())}
+    if stats:
+        lines+=["","collage statistics over samples:","","| statistic | mean ± se | max |","|---|---|---|"]
+        lines+=[f"| {m} | {v['mean']:.4f} ± {v['se']:.4f} | {v['max']:.4f} |" for m,v in stats.items()]
     with open(os.path.join(args.output_dir,"summary.md"),"w") as f:
         f.write("\n".join(lines)+"\n")
     print("\n".join(lines))
-    return {"table":table,"wins":wins}
+    return {"table":table,"wins":wins,"collage":stats}
 
 
 if __name__=='__main__':
