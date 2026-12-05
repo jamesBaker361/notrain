@@ -9,6 +9,8 @@ the closed-form samplers over one bank, shared by sample.py and attribution.py:
                with --regions each patch only matches patches of its own face part in an anchor's
                CelebAMask-HQ label map (masks.py), and --layout patches drops the CFDM for patch denoising
     ls         Kamb & Ganguli's local score machine (els.py) over those matches
+    els        their equivariant local score machine (patches from any position), over --els_images of them (its
+               cost grows with every image's every shift), chosen as the pyramid chooses its patch images
 every sample of retrieval, cfdm and pyramid is an exact convex combination of training data, so generate() can
 return its exact attribution, and can run on the bank without some images (exclude): an exact leave-k-out
 counterfactual, the same sampler retrained without them
@@ -22,7 +24,7 @@ from pyramid import pyramid_sizes,downsample_flat,build_pyramid_banks,sample_pyr
 from els import machine_sample,patch_schedule_from_fracs,CELEBA_PATCH_FRACS
 from bank import encode_texts_clip,tokens_path,bank_to_pixels
 
-METHODS=["retrieval","cfdm","pyramid","ls"]
+METHODS=["retrieval","cfdm","pyramid","ls","els"]
 
 
 def add_sampler_args(parser):
@@ -55,6 +57,7 @@ def add_sampler_args(parser):
     parser.add_argument("--anchor_radius",type=int,default=2,help="pyramid --layout anchor: neighbors come from within this many token cells of the anchor token's position")
     parser.add_argument("--anchor_tau",type=float,default=0.05,help="pyramid --layout anchor: softmax temperature on the neighbors' cosine similarities")
     parser.add_argument("--ls_patch_fracs",type=float,nargs="+",default=None,help="ls: 10 patch sizes from noise to data as fractions of the side, applied at the noise levels of 10-step DDIM on the linear schedule (default: Lukoianov et al.'s CelebA-64 fit)")
+    parser.add_argument("--els_images",type=int,default=50,help="els: images supplying patches, the best CLIP matches (w=0: uniformly random ones), as the pyramid's --patch_images")
     parser.add_argument("--ls_chunk",type=int,default=1024,help="ls: at most this many training images per chunk (fewer for big batches, for memory)")
     parser.add_argument("--attr_topk",type=int,default=8,help="pyramid attribution: bank patches kept per query patch for the per-pixel sources")
     parser.add_argument("--attr_sources",type=int,default=4,help="pyramid attribution: source pixels kept per output pixel")
@@ -175,7 +178,7 @@ class ClosedForm:
                 print(f"DINO-guided patch levels: {[s for s,on in zip(sizes[:-1],self.dino_levels) if on]} "
                       f"({args.dino_guide_model}, {self.dino.g}x{self.dino.g} tokens, positional rank {args.dino_debias_rank} removed, "
                       f"dino_lambda {args.dino_lambda}, layout {args.layout})")
-        if args.method=="ls":
+        if args.method in ["ls","els"]:
             self.ls_schedule=patch_schedule_from_fracs(args.ls_patch_fracs or CELEBA_PATCH_FRACS,self.shape[-1])
         self._banks={}
         print(f"median pairwise distance {self.scale:.4f}, sigma {self.sigma:.4f}")
@@ -263,7 +266,7 @@ class ClosedForm:
                 with --regions); with --layout patches, "layout" is the content attribution
         '''
         args,X=self.args,self.X
-        assert not attribution or args.method!="ls","the ls machine has no exact attribution"
+        assert not attribution or args.method not in ["ls","els"],"the ls machines have no exact attribution"
         if seed is not None:
             self.generator.manual_seed(seed)
         N=X.shape[0]
@@ -300,6 +303,20 @@ class ClosedForm:
                 onehot[torch.arange(n),idx.cpu()]=1
                 attr={"layout":onehot,"content":onehot}
             return out,prior_mass,{},attr
+        if args.method=="els":
+            # its images as patch_banks picks the pyramid's: random at w=0 (seeded by prompt), else the top matches
+            if w==0:
+                idx=torch.randperm(N,generator=torch.Generator().manual_seed(args.seed+p))
+                if exclude is not None:
+                    idx=idx[~torch.isin(idx,exclude.cpu())]
+                idx,els_prior=idx[:args.els_images],None
+            else:
+                idx=torch.topk(lp,min(args.els_images,N)).indices.cpu()
+                els_prior=lp[idx.to(lp.device)]
+            images=X[idx.to(X.device)].to(self.device).float().reshape(-1,*self.shape)
+            z0=torch.randn((n,*self.shape),generator=self.generator,device=self.device)
+            out=machine_sample("els",z0,images,self.ls_schedule,args.steps,els_prior,w)
+            return out.flatten(1),prior_mass,{},None
         X_w=X if sub is None else X[sub.to(X.device)]
         if args.method=="ls":
             z0=torch.randn((n,*self.shape),generator=self.generator,device=self.device)

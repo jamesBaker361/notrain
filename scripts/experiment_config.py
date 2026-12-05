@@ -123,7 +123,7 @@ for name,cfg in SETTINGS.items():
 # the images the prompts describe (sample.py --test_captions; held-out captions from caption.py --test); w=0 ignores
 # the prompt, so only w 1 and 4; grids for the first 8 captions. For these closed-form runs and every net
 t2i_flags="--test_captions 2000 --grid_prompts 8 --w 1 4"
-t2i_runs=["retrieval","ls","cfdm","pyramid","pyramid_anchor","pyramid_anchor_r0_tau0.01"]
+t2i_runs=["retrieval","ls","els","cfdm","pyramid","pyramid_anchor","pyramid_anchor_r0_tau0.01"]
 # CLIP score uses a different CLIP than the one conditioning the samplers (the bank's ViT-L/14)
 # 2000 samples (FID is biased upward at small N; fid_std is its bootstrap std), and a text-alignment score from
 # outside the CLIP family (BLIP image-text matching)

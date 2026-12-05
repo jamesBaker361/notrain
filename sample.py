@@ -11,6 +11,7 @@ each output row is: [top CLIP-retrieved training image | samples...] for one (pr
 --method retrieval: the baseline every closed-form sampler has to beat, training images drawn from the w-sharpened
     prior over the top-k CLIP matches (uniformly at w=0), i.e. the CFDM's sigma -> 0, exact-score limit
 --method ls: Kamb & Ganguli's local score machine over the top-k matches (els.py)
+--method els: their equivariant local score machine, over the top --els_images matches
 --method pyramid --pyramid_upsample: the ablation without patch levels (the CFDM layout, bicubic-upsampled)
 the closed-form samplers live in samplers.py, shared with attribution.py
 --test_captions N: the prompts are the BLIP captions of the first N held-out images (caption.py --test), one FID
@@ -43,7 +44,7 @@ parser.add_argument("--n_per_prompt",type=int,default=8)
 parser.add_argument("--test_captions",type=int,default=0,help="if > 0, prompt with the captions of this many held-out images (caption.py --test), one FID sample each; needs --fid_samples and --fid_ref_size equal to it")
 parser.add_argument("--grid_prompts",type=int,default=0,help="only the first this-many prompts get a grid and per-prompt metrics (0 = all)")
 parser.add_argument("--w",type=float,nargs="+",default=[0.0,1.0,4.0],help="text guidance weights to sweep; 0=unconditional, 1=exact conditional")
-parser.add_argument("--method",type=str,default="cfdm",choices=METHODS+["net"],help="cfdm: smoothed CFDM at full resolution; pyramid: CFDM at --coarse_size, then closed-form patch levels; net: a trained diffusion model (--model); retrieval: training images drawn from the prompt's top-k CLIP matches; ls: the local score machine (samplers.py)")
+parser.add_argument("--method",type=str,default="cfdm",choices=METHODS+["net"],help="cfdm: smoothed CFDM at full resolution; pyramid: CFDM at --coarse_size, then closed-form patch levels; net: a trained diffusion model (--model); retrieval: training images drawn from the prompt's top-k CLIP matches; ls / els: the (equivariant) local score machine (samplers.py)")
 parser.add_argument("--model",type=str,default="",help="--method net: 'pretrained:<repo>' (e.g. pretrained:google/ddpm-cifar10-32, as-is), a finetune.py path prefix (cross-attention models use the prompt with w as the CFG scale), or an --unconditional train.py prefix")
 parser.add_argument("--fid_samples",type=int,default=0,help="if > 0, generate this many extra samples per w (split across prompts) for FID/KID")
 parser.add_argument("--fid_ref_size",type=int,default=2000,help="reference images for FID/KID: held-out (X_test) and a random training subset")

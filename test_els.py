@@ -38,11 +38,22 @@ def test_ls_matches_brute_force(data,t,P):
     assert torch.allclose(ls_denoise(z,X,t,P,log_prior,w=1.5,chunk=3),brute_force(z,X,t,P,log_prior,1.5,False),atol=1e-10)
 
 
-@pytest.mark.parametrize("P",[1,3])
-def test_els_matches_brute_force(data,P):
+@pytest.mark.parametrize("t",[0.2,0.7])
+@pytest.mark.parametrize("P",[1,3,5,13])
+@pytest.mark.parametrize("chunk",[2**26,500])
+def test_els_matches_brute_force(data,t,P,chunk):
+    # 13: patches wider than the image, all zero padding at the far side; chunk 500: one image and a few shifts a step
     X,z,log_prior,g=data
-    out=els_denoise(z,X,0.5,P,log_prior,w=1.5,query_chunk=7,cand_chunk=50)
-    assert torch.allclose(out,brute_force(z,X,0.5,P,log_prior,1.5,True),atol=1e-10)
+    out=els_denoise(z,X,t,P,log_prior,w=1.5,chunk=chunk)
+    assert torch.allclose(out,brute_force(z,X,t,P,log_prior,1.5,True),atol=1e-10)
+
+
+def test_els_nonsquare():
+    g=torch.Generator().manual_seed(1)
+    X=torch.randn(3,2,4,7,generator=g,dtype=torch.float64)
+    z=torch.randn(2,2,4,7,generator=g,dtype=torch.float64)
+    lp=torch.zeros(3,dtype=torch.float64)
+    assert torch.allclose(els_denoise(z,X,0.4,3,lp),brute_force(z,X,0.4,3,lp,1.0,True),atol=1e-10)
 
 
 def test_ls_with_full_window_is_ideal(data):

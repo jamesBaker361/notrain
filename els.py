@@ -10,7 +10,7 @@ ideal_denoise: whole-image posterior mean (the exact optimal denoiser, memorizes
 ls_denoise:    local score machine. Each output pixel is the posterior mean of the center pixel of a
                P x P patch, over the patches of every training image at the same position
 els_denoise:   equivariant local score machine. Same, but candidates are P x P patches from every
-               position of every (candidate) training image
+               position of every (candidate) training image (computed as ls over every shifted copy)
 patches are zero-padded at the borders, like a conv net with zero padding.
 X: (N,C,H,W) training latents, z: (B,C,H,W), log_prior: (N,) or (B,N) over training images.
 '''
@@ -99,44 +99,54 @@ def ls_denoise(z:torch.Tensor,X:torch.Tensor,t:float,P:int,log_prior:torch.Tenso
     return acc/s[:,None]
 
 
-def _unfold_patches(x:torch.Tensor,P:int)->torch.Tensor:
-    # (B,C,H,W) -> (B,H*W,C*P*P), zero padded, one patch centered on each pixel
-    return F.unfold(x,P,padding=P//2).transpose(1,2)
-
-
 def els_denoise(z:torch.Tensor,X:torch.Tensor,t:float,P:int,log_prior:torch.Tensor=None,w:float=1.0,
-                query_chunk:int=256,cand_chunk:int=65536)->torch.Tensor:
+                chunk:int=2**26)->torch.Tensor:
     '''
-    equivariant patch posterior mean at every pixel: candidates are patches centered on every pixel of
-    every image in X (pass a subset of images to keep this tractable: cost is B*H*W x N*H*W).
-    each candidate patch carries its parent image's prior
+    equivariant patch posterior mean at every pixel: candidates are patches centered on every pixel of every image
+    in X, each carrying its parent image's prior. Comparing the query at r with the candidate centered at r + d is
+    the local (same-position) comparison against the image shifted by d, so this is ls_denoise over every shifted
+    copy of every image, without materializing patches: a candidate's norm is its image's box-summed square at
+    r + d, and its center X(r + d), both windows of zero-padded maps (candidates centered outside the image are
+    masked out). Exact (test_els.py), at a cost that doesn't grow with P: N*(2H-1)*(2W-1) local comparisons, so
+    pass a subset of images. chunk: logits elements per step (images x rows of shifts at a time)
     '''
     assert P%2==1,"patch size must be odd"
     B,C,H,W=z.shape
     N=X.shape[0]
-    R=H*W
-    cand=_unfold_patches(X,P).reshape(N*R,-1)
-    centers=X.permute(0,2,3,1).reshape(N*R,C)
-    c_sq=cand.pow(2).sum(-1)
-    prior=_prior_logits(log_prior,w,B,N,z.device).repeat_interleave(R,dim=1)
-    q_all=_unfold_patches(z,P)
-    out=torch.empty(B,R,C,device=z.device,dtype=z.dtype)
-    for b in range(B):
-        for q0 in range(0,R,query_chunk):
-            q=q_all[b,q0:q0+query_chunk]
-            m=torch.full((q.shape[0],),-math.inf,device=z.device,dtype=z.dtype)
-            s=torch.zeros(q.shape[0],device=z.device,dtype=z.dtype)
-            acc=torch.zeros(q.shape[0],C,device=z.device,dtype=z.dtype)
-            for c0 in range(0,N*R,cand_chunk):
-                logits=(2*t*q@cand[c0:c0+cand_chunk].T-t*t*c_sq[c0:c0+cand_chunk])/(2*(1-t)**2)+prior[b,c0:c0+cand_chunk]
-                m_new=torch.maximum(m,logits.amax(1))
-                scale=torch.exp(m-m_new)
-                e=torch.exp(logits-m_new[:,None])
-                s=s*scale+e.sum(1)
-                acc=acc*scale[:,None]+e@centers[c0:c0+cand_chunk]
-                m=m_new
-            out[b,q0:q0+query_chunk]=acc/s[:,None]
-    return out.transpose(1,2).reshape(B,C,H,W)
+    Sy,Sx=2*H-1,2*W-1
+    prior=_prior_logits(log_prior,w,B,N,z.device)
+    # (Sy,Sx,H,W): the candidate center r + d is inside the image, d = (ky - (H-1), kx - (W-1))
+    inside=F.pad(torch.ones(1,1,H,W,device=z.device),(W-1,W-1,H-1,H-1))
+    valid=inside.unfold(2,H,1).unfold(3,W,1)[0,0]>0
+    m=torch.full((B,H,W),-math.inf,device=z.device,dtype=z.dtype)
+    s=torch.zeros(B,H,W,device=z.device,dtype=z.dtype)
+    acc=torch.zeros(B,C,H,W,device=z.device,dtype=z.dtype)
+    per=max(1,chunk//(B*Sx*H*W))
+    n_chunk=min(N,per)
+    rows=max(1,min(Sy,per//n_chunk))
+    for n0 in range(0,N,n_chunk):
+        # chunks move to z's device, so X can stay on the CPU
+        Xc=X[n0:n0+n_chunk].to(z.device,z.dtype)
+        n=Xc.shape[0]
+        # every shift's centers and candidate norms: (n,C,Sy,Sx,H,W) and (n,Sy,Sx,H,W) windows (views)
+        win=F.pad(Xc,(W-1,W-1,H-1,H-1)).unfold(2,H,1).unfold(3,W,1)
+        norms=F.pad(_box_sum(Xc.pow(2).sum(1),P),(W-1,W-1,H-1,H-1)).unfold(1,H,1).unfold(2,W,1)
+        for k0 in range(0,Sy,rows):
+            k1=min(Sy,k0+rows)
+            centers=win[:,:,k0:k1].permute(0,2,3,1,4,5).reshape(-1,C,H,W)
+            cross=_box_sum(torch.einsum("bchw,kchw->bkhw",z,centers),P).reshape(B,n,-1,H,W)
+            sq=norms[:,k0:k1].reshape(1,n,-1,H,W)
+            logits=(2*t*cross-t*t*sq)/(2*(1-t)**2)+prior[:,n0:n0+n,None,None,None]
+            logits=logits.masked_fill(~valid[k0:k1].reshape(1,1,-1,H,W),-math.inf).flatten(1,2)
+            m_new=torch.maximum(m,logits.amax(1))
+            # pixels with no valid candidate yet: -inf - -inf would be nan
+            m_safe=torch.where(torch.isinf(m_new),torch.zeros_like(m_new),m_new)
+            scale=torch.exp(m-m_safe)
+            e=torch.exp(logits-m_safe[:,None])
+            s=s*scale+e.sum(1)
+            acc=acc*scale[:,None]+torch.einsum("bkhw,kchw->bchw",e,centers)
+            m=m_new
+    return acc/s[:,None]
 
 
 def denoise(kind:str,z:torch.Tensor,X:torch.Tensor,t:float,P:int=None,log_prior:torch.Tensor=None,w:float=1.0,**kwargs)->torch.Tensor:
@@ -210,18 +220,18 @@ def patch_schedule_from_fracs(fracs:list,side:int,ts:list=None):
 
 
 @torch.no_grad()
-def calibrate_patch_schedule(x0_fn,z0:torch.Tensor,X:torch.Tensor,ts:list,candidates:list,batch:int=16,**kwargs):
+def calibrate_patch_schedule(x0_fn,z0:torch.Tensor,X:torch.Tensor,ts:list,candidates:list,batch:int=16,kind:str="ls",**kwargs):
     '''
     Kamb & Ganguli's one time-dependent hyperparameter, fitted to a network: at each step t of the grid ts (ending at 1),
-    the patch size whose local score posterior mean best matches the network's x0 prediction x0_fn(z, t) (median
-    per-sample r^2), on the network's own trajectory from z0 (B,C,H,W)
+    the patch size whose local score posterior mean (kind "ls", or "els" for the equivariant machine) best matches the
+    network's x0 prediction x0_fn(z, t) (median per-sample r^2), on the network's own trajectory from z0 (B,C,H,W)
     returns (sizes per step, r2 table: per step, the median r^2 of each candidate)
     '''
     z=z0
     sizes,table=[],[]
     for t,t_next in zip(ts[:-1],ts[1:]):
         x0=torch.cat([x0_fn(z[i:i+batch],t) for i in range(0,z.shape[0],batch)])
-        scores=[float(torch.cat([r2(ls_denoise(z[i:i+batch],X,t,P,**kwargs),x0[i:i+batch]) for i in range(0,z.shape[0],batch)]).median())
+        scores=[float(torch.cat([r2(denoise(kind,z[i:i+batch],X,t,P,**kwargs),x0[i:i+batch]) for i in range(0,z.shape[0],batch)]).median())
                 for P in candidates]
         sizes.append(candidates[int(np.argmax(scores))])
         table.append(scores)

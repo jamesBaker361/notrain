@@ -13,6 +13,8 @@ methods, all over the whole training set:
               matches the target's x0 prediction (median r^2)
     ls_lkl    the same machine with the patch sizes Lukoianov et al. fitted to their attention-free CelebA-64 DDPM
               (--ls_patch_fracs), at the noise levels they were fitted at
+    els       Kamb & Ganguli's equivariant local score machine (patches from any position) over --patch_images random
+              images (its cost grows with every image's every shift), its patch sizes calibrated like ls's
     pyramid   the CFDM -> patch pyramid (pyramid.py) on --patch_images random images (as sample.py's w=0), every
               level started from z0 itself: the CFDM from z0 brought to the coarsest level at t_min, each patch level
               from z0 brought to its size (rescaled to unit variance)
@@ -41,7 +43,7 @@ parser=argparse.ArgumentParser()
 parser.add_argument("--bank",type=str,default="banks/cifar10_pix32.pt")
 parser.add_argument("--model",type=str,required=True,help="target trained network")
 parser.add_argument("--other_models",type=str,nargs="*",default=[],help="other trained networks, compared to the target like the analytical methods")
-parser.add_argument("--methods",type=str,nargs="+",default=["ideal","cfdm","ls","ls_lkl"],choices=["ideal","cfdm","ls","ls_lkl","pyramid","pyramid_anchor"])
+parser.add_argument("--methods",type=str,nargs="+",default=["ideal","cfdm","ls","ls_lkl"],choices=["ideal","cfdm","ls","ls_lkl","els","pyramid","pyramid_anchor"])
 parser.add_argument("--n",type=int,default=64,help="samples (shared noise draws)")
 parser.add_argument("--batch",type=int,default=16)
 parser.add_argument("--steps",type=int,default=10)
@@ -55,7 +57,7 @@ parser.add_argument("--ls_chunk",type=int,default=1024,help="training images per
 parser.add_argument("--bank_device",type=str,default="auto",choices=["auto","cpu","cuda"],help="auto keeps banks over 4GB in CPU memory (ideal and ls stream it)")
 parser.add_argument("--coarse_size",type=int,default=16,help="pyramid: short side of the CFDM level (sample.py's)")
 parser.add_argument("--patch_size",type=int,default=7,help="pyramid: patch side at every patch level")
-parser.add_argument("--patch_images",type=int,default=50,help="pyramid: random images supplying patches")
+parser.add_argument("--patch_images",type=int,default=50,help="pyramid and els: random images supplying patches")
 parser.add_argument("--pyramid_steps",type=int,default=10,help="pyramid: denoising steps per patch level")
 parser.add_argument("--fold_rho",type=float,default=0.2)
 parser.add_argument("--anchor_k",type=int,default=8)
@@ -104,23 +106,25 @@ def main(args):
     generator=torch.Generator(device=device).manual_seed(args.seed)
     sigma=args.sigma*median_distance(X,generator=torch.Generator(device=X.device).manual_seed(args.seed))
     lkl_schedule=patch_schedule_from_fracs(args.ls_patch_fracs or CELEBA_PATCH_FRACS,shape[-1])
-    ls_schedule,calibration=None,None
-    if "ls" in methods:
-        ts=torch.linspace(t_min,1.0,args.steps+1).tolist()
-        candidates=sorted({max(1,int(round(f*shape[-1])))|1 for f in args.ls_candidates},reverse=True)
-        z_cal=torch.randn((args.ls_cal_n,*shape),generator=torch.Generator().manual_seed(args.seed+1)).to(device)
-        print(f"calibrating ls patch sizes {candidates} to the target on {args.ls_cal_n} noise draws")
-        sizes,table=calibrate_patch_schedule(nets["target"].x0,z_cal,Xr,ts,candidates,args.batch,chunk=args.ls_chunk)
-        ls_schedule=patch_schedule_from_fracs([P/shape[-1] for P in sizes],shape[-1],ts[:-1])
-        calibration={"t":ts[:-1],"sizes":sizes,"candidates":candidates,"median_r2":table}
+    # w=0 in sample.py: uniformly random patch images (pyramid) and els images, the same ones for every sample
+    idx=torch.randperm(X.shape[0],generator=torch.Generator().manual_seed(args.seed))[:args.patch_images]
+    images=X[idx.to(X.device)].to(device).float().reshape(-1,*shape)
+    schedules,calibration={},{}
+    ts=torch.linspace(t_min,1.0,args.steps+1).tolist()
+    candidates=sorted({max(1,int(round(f*shape[-1])))|1 for f in args.ls_candidates},reverse=True)
+    z_cal=torch.randn((args.ls_cal_n,*shape),generator=torch.Generator().manual_seed(args.seed+1)).to(device)
+    for kind,data,kw in [("ls",Xr,{"chunk":args.ls_chunk}),("els",images,{})]:
+        if kind not in methods:
+            continue
+        print(f"calibrating {kind} patch sizes {candidates} to the target on {args.ls_cal_n} noise draws")
+        sizes,table=calibrate_patch_schedule(nets["target"].x0,z_cal,data,ts,candidates,args.batch,kind=kind,**kw)
+        schedules[kind]=patch_schedule_from_fracs([P/shape[-1] for P in sizes],shape[-1],ts[:-1])
+        calibration[kind]={"t":ts[:-1],"sizes":sizes,"candidates":candidates,"median_r2":table}
 
     pyr=None
     if any(m.startswith("pyramid") for m in methods):
         sizes=pyramid_sizes(shape[1],shape[2],args.coarse_size)
         X_coarse=downsample_flat(X,shape,sizes[-1],device)
-        # w=0 in sample.py: uniformly random patch images, the same ones for every sample
-        idx=torch.randperm(X.shape[0],generator=torch.Generator().manual_seed(args.seed))[:args.patch_images]
-        images=X[idx.to(X.device)].to(device).float().reshape(-1,*shape)
         pyr={"sizes":sizes,"X_coarse":X_coarse,"idx":idx,"banks":build_pyramid_banks(images,args.coarse_size,args.patch_size),
              "sigma":args.sigma*median_distance(X_coarse,generator=torch.Generator(device=device).manual_seed(args.seed))}
         if "pyramid_anchor" in methods:
@@ -162,7 +166,9 @@ def main(args):
         if method=="ideal":
             return machine_sample("ideal",z0,Xr,None,args.steps,t_min=t_min)
         if method=="ls":
-            return machine_sample("ls",z0,Xr,ls_schedule,args.steps,t_min=t_min,chunk=args.ls_chunk)
+            return machine_sample("ls",z0,Xr,schedules["ls"],args.steps,t_min=t_min,chunk=args.ls_chunk)
+        if method=="els":
+            return machine_sample("els",z0,images,schedules["els"],args.steps,t_min=t_min)
         if method=="ls_lkl":
             return machine_sample("ls",z0,Xr,lkl_schedule,args.steps,t_min=t_min,chunk=args.ls_chunk)
         return sample(B,X,None,w=0,sigma=sigma,M=args.M,steps=args.steps,start_t=t_min,generator=generator,z0=z0.flatten(1)).reshape(z0.shape)
@@ -195,13 +201,13 @@ def main(args):
     lines=[f"target: {args.model}","","| method | r2 median | r2 mean ± std | MSE vs target | seconds/sample |","|---|---|---|---|---|"]
     for m,v in results.items():
         lines.append(f"| {m} | {v['r2_median']:.3f} | {v['r2_mean']:.3f} ± {v['r2_std']:.3f} | {v['mse_mean']:.4f} ± {v['mse_std']:.4f} | {v['seconds_per_sample']:.2f} |")
-    if calibration:
-        lines+=["",f"ls patch sizes calibrated to the target, per step (t): "+", ".join(f"{P} ({t:.2f})" for P,t in zip(calibration["sizes"],calibration["t"]))]
+    for kind,c in calibration.items():
+        lines+=["",f"{kind} patch sizes calibrated to the target, per step (t): "+", ".join(f"{P} ({t:.2f})" for P,t in zip(c["sizes"],c["t"]))]
     print("\n".join(lines))
 
     os.makedirs(args.output_dir,exist_ok=True)
     with open(os.path.join(args.output_dir,"agreement.json"),"w") as f:
-        json.dump({"args":vars(args),"t_min":t_min,"results":results,"ls_calibration":calibration},f,indent=4)
+        json.dump({"args":vars(args),"t_min":t_min,"results":results,"calibration":calibration},f,indent=4)
     with open(os.path.join(args.output_dir,"agreement.md"),"w") as f:
         f.write("\n".join(lines)+"\n")
     # one row per method (target first), same noise in each column

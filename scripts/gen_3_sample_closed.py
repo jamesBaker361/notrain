@@ -1,5 +1,5 @@
 # stage 3 (after 1; can run alongside 2): the closed-form samplers: the retrieval baseline, Kamb & Ganguli's ls
-# machine, the whole-image CFDM on the prompt's top-K CLIP matches, the pyramid's CFDM layout alone (upsampled:
+# and els machines, the whole-image CFDM on the prompt's top-K CLIP matches, the pyramid's CFDM layout alone (upsampled:
 # what the patch levels add), each pyramid variant (pyramid_variants), and the patch size / fold / patch image sweep
 # where it's cheap (pyramid_sweep)
 # usage: python scripts/gen_3_sample_closed.py [setting ...] | bash
@@ -11,6 +11,8 @@ for name in selected_settings():
     runs={"retrieval":"--method retrieval --top_k 1000"}
     if cfg.get("ls",True):
         runs["ls"]="--method ls --top_k 1000 --steps 10"
+        # the equivariant machine, over the 50 best matches (the pyramid's patch images)
+        runs["els"]="--method els --top_k 1000 --steps 10 --els_images 50"
     if cfg.get("cfdm",True):
         runs["cfdm"]=f"--method cfdm {cfdm_flags} {cfg.get('cfdm_extra','')}"
     runs["cfdm_upsample"]=f"--method pyramid --pyramid_upsample {cfdm_flags} {cfg.get('pyramid','')}"
