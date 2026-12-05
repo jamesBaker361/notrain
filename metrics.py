@@ -92,9 +92,10 @@ class ReferenceMetrics:
             torch.manual_seed(seed)
             kid_mean,kid_std=self.kid.compute()
         fake=torch.cat(self.fake_feats)
-        precision,recall=precision_recall(self.real_feats,fake,self.pr_k)
-        # on the CPU: cuSOLVER can fail to initialize on a GPU the sampler has filled (torchmetrics' FID runs there)
+        # on the CPU: cuSOLVER can fail to initialize on a GPU the sampler has filled (torchmetrics' FID runs there),
+        # and even precision/recall's 2000x2000 distances can run out of memory there
         real,fake=self.real_feats.cpu(),fake.cpu()
+        precision,recall=precision_recall(real,fake,self.pr_k)
         mu1,cov1,cov1_sqrt=reference_stats(real)
         out={"fid":frechet_distance(mu1,cov1_sqrt,cov1,fake),"kid":float(kid_mean),"kid_std":float(kid_std),
              "precision":precision,"recall":recall}
