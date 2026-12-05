@@ -13,6 +13,11 @@ methods, all over the whole training set:
               matches the target's x0 prediction (median r^2)
     ls_lkl    the same machine with the patch sizes Lukoianov et al. fitted to their attention-free CelebA-64 DDPM
               (--ls_patch_fracs), at the noise levels they were fitted at
+    pyramid   the CFDM -> patch pyramid (pyramid.py) on --patch_images random images (as sample.py's w=0), every
+              level started from z0 itself: the CFDM from z0 brought to the coarsest level at t_min, each patch level
+              from z0 brought to its size (rescaled to unit variance)
+    pyramid_anchor  the same with the anchor layout, the anchor being the bank image the ideal denoiser favours
+              at the first step (nearest to z0's coarsest level at t_min), so it too is a function of z0
 r^2 is reported as mean, std and median over samples (Kamb & Ganguli report the median; a few low-contrast targets
 make the per-sample r^2 very negative and dominate the mean), and every per-sample value is in agreement.json
 usage: sbatch runpygpu_chip.sh agreement.py --bank banks/cifar10_pix32.pt --model weights/cifar10_scratch/ema --other_models pretrained:google/ddpm-cifar10-32 --output_dir outputs/agreement_cifar10
@@ -28,13 +33,15 @@ from experiment_helpers.image_helpers import concat_images_horizontally,concat_i
 from bank import bank_to_pixels,to_pil,load_bank_vae,load_clip,encode_texts_clip_tokens
 from pretrained import TrainedNet
 from cfdm import sample,median_distance
+from pyramid import pyramid_sizes,downsample_flat,build_pyramid_banks,sample_pyramid,resize,anchor_layout
+from samplers import DinoTokens
 from els import machine_sample,r2,patch_schedule_from_fracs,calibrate_patch_schedule,CELEBA_PATCH_FRACS
 
 parser=argparse.ArgumentParser()
 parser.add_argument("--bank",type=str,default="banks/cifar10_pix32.pt")
 parser.add_argument("--model",type=str,required=True,help="target trained network")
 parser.add_argument("--other_models",type=str,nargs="*",default=[],help="other trained networks, compared to the target like the analytical methods")
-parser.add_argument("--methods",type=str,nargs="+",default=["ideal","cfdm","ls","ls_lkl"],choices=["ideal","cfdm","ls","ls_lkl"])
+parser.add_argument("--methods",type=str,nargs="+",default=["ideal","cfdm","ls","ls_lkl"],choices=["ideal","cfdm","ls","ls_lkl","pyramid","pyramid_anchor"])
 parser.add_argument("--n",type=int,default=64,help="samples (shared noise draws)")
 parser.add_argument("--batch",type=int,default=16)
 parser.add_argument("--steps",type=int,default=10)
@@ -46,6 +53,16 @@ parser.add_argument("--ls_candidates",type=float,nargs="+",default=[1.0,0.75,0.5
                     help="ls: candidate patch sizes as fractions of the side (rounded up to odd; 0 = 1 pixel)")
 parser.add_argument("--ls_chunk",type=int,default=1024,help="training images per chunk in the ls machine (memory)")
 parser.add_argument("--bank_device",type=str,default="auto",choices=["auto","cpu","cuda"],help="auto keeps banks over 4GB in CPU memory (ideal and ls stream it)")
+parser.add_argument("--coarse_size",type=int,default=16,help="pyramid: short side of the CFDM level (sample.py's)")
+parser.add_argument("--patch_size",type=int,default=7,help="pyramid: patch side at every patch level")
+parser.add_argument("--patch_images",type=int,default=50,help="pyramid: random images supplying patches")
+parser.add_argument("--pyramid_steps",type=int,default=10,help="pyramid: denoising steps per patch level")
+parser.add_argument("--fold_rho",type=float,default=0.2)
+parser.add_argument("--anchor_k",type=int,default=8)
+parser.add_argument("--anchor_radius",type=int,default=2)
+parser.add_argument("--anchor_tau",type=float,default=0.05)
+parser.add_argument("--dino_guide_model",type=str,default="facebook/dinov3-vits16-pretrain-lvd1689m",help="pyramid_anchor: DINO for the anchor layout")
+parser.add_argument("--dino_guide_size",type=int,default=224)
 parser.add_argument("--n_show",type=int,default=8,help="samples shown in the comparison grid")
 parser.add_argument("--output_dir",type=str,default="outputs/agreement")
 parser.add_argument("--seed",type=int,default=123)
@@ -97,8 +114,49 @@ def main(args):
         ls_schedule=patch_schedule_from_fracs([P/shape[-1] for P in sizes],shape[-1],ts[:-1])
         calibration={"t":ts[:-1],"sizes":sizes,"candidates":candidates,"median_r2":table}
 
+    pyr=None
+    if any(m.startswith("pyramid") for m in methods):
+        sizes=pyramid_sizes(shape[1],shape[2],args.coarse_size)
+        X_coarse=downsample_flat(X,shape,sizes[-1],device)
+        # w=0 in sample.py: uniformly random patch images, the same ones for every sample
+        idx=torch.randperm(X.shape[0],generator=torch.Generator().manual_seed(args.seed))[:args.patch_images]
+        images=X[idx.to(X.device)].to(device).float().reshape(-1,*shape)
+        pyr={"sizes":sizes,"X_coarse":X_coarse,"idx":idx,"banks":build_pyramid_banks(images,args.coarse_size,args.patch_size),
+             "sigma":args.sigma*median_distance(X_coarse,generator=torch.Generator(device=device).manual_seed(args.seed))}
+        if "pyramid_anchor" in methods:
+            dino=DinoTokens(args.dino_guide_model,device,args.dino_guide_size)
+            pyr["dino_grid"]=lambda x:dino.grid(bank_to_pixels(bank,x.flatten(1),vae))
+            pyr["tokens"]=pyr["dino_grid"](images)
+            pyr["coarse_images"]=resize(images,sizes[-1])
+        print(f"pyramid levels {sizes}, {args.patch_size}x{args.patch_size} patches from {args.patch_images} random images")
+
+    def pyramid_run(method:str,z0:torch.Tensor)->torch.Tensor:
+        B=z0.shape[0]
+
+        def at(size):
+            # z0 at a level's size, back to unit variance (shrinking averages the noise down)
+            if tuple(size)==tuple(z0.shape[-2:]):
+                return z0
+            z=resize(z0,size)
+            return z/z.flatten(1).std(-1).view(-1,1,1,1)
+
+        coarse_z=at(pyr["sizes"][-1]).flatten(1)
+        layout,cfdm_z0=None,coarse_z
+        if method=="pyramid_anchor":
+            # the ideal denoiser's first step weights bank image i by exp(-|z - t x_i|^2 / 2(1-t)^2): its favourite
+            anchor=torch.cdist(coarse_z,t_min*pyr["X_coarse"]).argmin(1).cpu()
+            anchor_tokens=pyr["dino_grid"](X[anchor.to(X.device)].to(device).float().reshape(B,*shape))
+            x0,feat,_=anchor_layout(anchor_tokens,pyr["tokens"],pyr["coarse_images"],args.anchor_k,args.anchor_radius,
+                                    args.anchor_tau,exclude=(anchor[:,None]==pyr["idx"][None,:]).to(device))
+            layout,cfdm_z0=(x0,feat),None
+        return sample_pyramid(B,pyr["X_coarse"],shape,pyr["banks"],args.coarse_size,args.patch_size,None,w=0,
+                              sigma=pyr["sigma"],M=args.M,cfdm_steps=args.steps,start_t=t_min,steps=args.pyramid_steps,
+                              rho=args.fold_rho,generator=generator,layout=layout,cfdm_z0=cfdm_z0,level_z0=at).reshape(z0.shape)
+
     def run(method:str,z0:torch.Tensor)->torch.Tensor:
         B=z0.shape[0]
+        if method.startswith("pyramid"):
+            return pyramid_run(method,z0)
         if method in nets:
             return nets[method].sample(z0,args.steps,t_min)
         if method=="ideal":

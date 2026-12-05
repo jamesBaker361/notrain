@@ -159,6 +159,23 @@ def test_sample_pyramid_mixes_images(images):
     assert nearest.mean()<0.25*noise.mean()
 
 
+def test_sample_pyramid_shared_noise(images):
+    # agreement.py: with the CFDM start and every level's noise given, the samples don't depend on the generator
+    x,_=images
+    shape=(3,16,16)
+    coarse=downsample_flat(x.flatten(1),shape,(8,8),"cpu")
+    banks=build_pyramid_banks(x,8,5)
+    z0=torch.randn(2,*shape,generator=torch.Generator().manual_seed(1))
+    level_z0=lambda size:z0 if tuple(size)==(16,16) else resize(z0,size)
+    run=lambda seed:sample_pyramid(2,coarse,shape,banks,8,5,sigma=0.0,cfdm_steps=5,start_t=0.1,steps=4,
+                                   generator=torch.Generator().manual_seed(seed),cfdm_z0=level_z0((8,8)).flatten(1),
+                                   level_z0=level_z0)
+    assert torch.allclose(run(0),run(1))
+    other=sample_pyramid(2,coarse,shape,banks,8,5,sigma=0.0,cfdm_steps=5,start_t=0.1,steps=4,
+                         generator=torch.Generator().manual_seed(0))
+    assert not torch.allclose(run(0),other)
+
+
 def test_attribution_is_exact(images):
     x,g=images
     p=5

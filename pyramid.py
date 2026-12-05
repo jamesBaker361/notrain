@@ -330,19 +330,19 @@ def blend(fine:torch.Tensor,coarser:torch.Tensor)->torch.Tensor:
 def sample_level(n:int,bank:dict,shape:tuple,p:int,coarser:torch.Tensor,steps:int=10,rho:float=0.2,eta:float=0.0,
                  generator:torch.Generator=None,max_elements:int=2**27,return_attribution:bool=False,
                  topk:int=8,n_sources:int=4,q_feat:torch.Tensor=None,q_label:torch.Tensor=None,
-                 q_exclude:torch.Tensor=None):
+                 q_exclude:torch.Tensor=None,z_init:torch.Tensor=None):
     '''
     one patch level from pure noise, DDIM-style (eta=0 deterministic, eta=1 fresh noise every step), with the
     noise estimated before the blend and no blend on the last step (as in efficient-SID's uncond sampler)
     shape: (C,H,W) of this level, coarser: (n,C,h,w) finished level below, or None (the coarsest level: no
     blend) -> (n,C,H,W); q_feat: (n,L,D) query descriptors for a bank with DINO features (the same at every step:
-    they come from coarser), q_label/q_exclude: image_denoise's
+    they come from coarser), q_label/q_exclude: image_denoise's; z_init: (n,C,H,W) the starting noise instead of a draw
     the unblended last step makes the output exactly the patch fold, so return_attribution also returns its
     attribution (image_denoise)
     '''
     device=bank["patches"].device
     window=gaussian_window(shape[0],p,rho).to(device)
-    z=torch.randn((n,*shape),generator=generator,device=device)
+    z=torch.randn((n,*shape),generator=generator,device=device) if z_init is None else z_init.to(device)
     ts=torch.linspace(0.0,1.0,steps+1).tolist()
     maps=None
     for t,t_next in zip(ts[:-1],ts[1:]):
@@ -436,7 +436,8 @@ def sample_pyramid(n:int,coarse_X:torch.Tensor,shape:tuple,banks:list,coarse_siz
                    w:float=1.0,sigma:float=0.0,M:int=1,cfdm_steps:int=50,start_t:float=0.0,steps:int=10,rho:float=0.2,
                    eta:float=0.0,generator:torch.Generator=None,max_elements:int=2**27,return_levels:bool=False,
                    return_attribution:bool=False,topk:int=8,n_sources:int=4,query_tokens=None,layout=None,
-                   region_labels:torch.Tensor=None,exclude_parent:torch.Tensor=None,cfdm_z0:torch.Tensor=None):
+                   region_labels:torch.Tensor=None,exclude_parent:torch.Tensor=None,cfdm_z0:torch.Tensor=None,
+                   level_z0=None):
     '''
     coarse_X: (N,C*hc*wc) bank points at the coarsest level (downsample_flat), with log_prior (N,) for the CFDM
     there; sigma is the absolute CFDM smoothing; shape: (C,H,W) at full resolution; banks: build_pyramid_banks
@@ -446,6 +447,8 @@ def sample_pyramid(n:int,coarse_X:torch.Tensor,shape:tuple,banks:list,coarse_siz
     region_labels: (n,H,W) a label map per sample at any resolution: each query patch only uses bank patches of
     its center pixel's class; exclude_parent: (n,) a patch image each sample may not use (-1: none)
     cfdm_z0: (n,D) the CFDM's starting point at start_t instead of a draw from the noised mixture
+    level_z0: size -> (n,C,*size), every patch level's starting noise instead of a draw (agreement.py: one z0
+    shared with a trained net, brought to each level)
     banks with one more entry than the patch levels (build_pyramid_banks(coarsest=True)) make the coarsest level
     patch denoising from noise too, without a CFDM; attribution["layout"] is then None
     returns (n,C*H*W), with return_levels also every finished level, coarsest first, and with return_attribution
@@ -466,7 +469,8 @@ def sample_pyramid(n:int,coarse_X:torch.Tensor,shape:tuple,banks:list,coarse_siz
         # no patch levels above it: this level is the output, and its attribution is the content
         only=len(banks)==1
         x=sample_level(n,banks[-1],(C,*sizes[-1]),p,None,steps,rho,eta,generator,max_elements,
-                       return_attribution and only,topk,n_sources,q_label=labels_at(sizes[-1]),q_exclude=exclude_parent)
+                       return_attribution and only,topk,n_sources,q_label=labels_at(sizes[-1]),q_exclude=exclude_parent,
+                       z_init=None if level_z0 is None else level_z0(sizes[-1]))
         if return_attribution and only:
             x,attribution["content"]=x
         banks=banks[:-1]
@@ -489,7 +493,7 @@ def sample_pyramid(n:int,coarse_X:torch.Tensor,shape:tuple,banks:list,coarse_siz
             assert query_tokens is not None,"a bank with DINO features needs query_tokens"
             q_feat=patch_features(query_tokens(x),size,p)
         x=sample_level(n,bank,(C,*size),p,x,steps,rho,eta,generator,max_elements,return_attribution and finest,
-                       topk,n_sources,q_feat,labels_at(size),exclude_parent)
+                       topk,n_sources,q_feat,labels_at(size),exclude_parent,None if level_z0 is None else level_z0(size))
         if return_attribution and finest:
             x,attribution["content"]=x
         levels.append(x)
