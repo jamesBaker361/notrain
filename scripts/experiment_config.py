@@ -149,6 +149,8 @@ def pyramid_sweep(cfg:dict)->dict:
         runs.update({f"pyramid_anchor_k{k}":f"--layout anchor --anchor_k {k}" for k in [1,4,32]})
         runs.update({f"pyramid_anchor_r{r}":f"--layout anchor --anchor_radius {r}" for r in [0,1,4]})
         runs.update({f"pyramid_anchor_tau{t}":f"--layout anchor --anchor_tau {t}" for t in [0.01,0.2]})
+        # the two that helped most on pix64 (same-cell neighbors, a near-argmax softmax), together
+        runs["pyramid_anchor_r0_tau0.01"]="--layout anchor --anchor_radius 0 --anchor_tau 0.01"
         # face-part regions (--regions): an anchor's CelebAMask-HQ mask, every patch matched only to patches of
         # its own part (not the anchor's), with the CFDM started from the anchor, or with no CFDM at all
         if cfg.get("masks") and os.path.exists(cfg["masks"]):
