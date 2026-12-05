@@ -1,3 +1,4 @@
+import json
 import math
 import torch
 import pytest
@@ -98,6 +99,25 @@ def test_celebahq_architecture_at_64(tmp_path):
 def test_sample_size_must_divide():
     with pytest.raises(AssertionError):
         DiffusionNet("google/ddpm-celebahq-256","scratch",sample_size=48)
+
+
+def test_schedule_shift(tmp_path):
+    base=DiffusionNet("CompVis/ldm-celebahq-256","scratch",sample_size=32,channels=4)
+    net=DiffusionNet("CompVis/ldm-celebahq-256","scratch",sample_size=32,channels=4,schedule_shift=3.0)
+    # every timestep's log-SNR drops by exactly 2 log 3, so the net starts from noisier z
+    logsnr=lambda a:torch.log(a/(1-a))
+    assert torch.allclose(logsnr(base.alphas_cumprod)-logsnr(net.alphas_cumprod),torch.full((1000,),2*math.log(3.0)),atol=1e-3)
+    assert net.t_min<base.t_min
+    net.save(str(tmp_path/"m"))
+    loaded,_=DiffusionNet.load(str(tmp_path/"m"))
+    assert torch.equal(loaded.alphas_cumprod,net.alphas_cumprod)
+    # nets saved before the shift existed load unshifted
+    meta=json.loads((tmp_path/"m.json").read_text())
+    del meta["diffusion_net"]["schedule_shift"]
+    (tmp_path/"m.json").write_text(json.dumps(meta))
+    assert torch.equal(DiffusionNet.load(str(tmp_path/"m"))[0].alphas_cumprod,base.alphas_cumprod)
+    with pytest.raises(AssertionError):
+        DiffusionNet("CompVis/ldm-celebahq-256","pretrained",schedule_shift=3.0)
 
 
 def test_scratch_channels_override(tmp_path):

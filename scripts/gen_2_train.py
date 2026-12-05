@@ -8,5 +8,5 @@ for name in selected_settings():
         if kind not in cfg["nets"]:
             continue
         print(sbatch(f"{kind}_{name}",f"train/{name}_{kind}",
-                     f"finetune.py --bank {cfg['bank']} --base {cfg['base']} --name {name}_{kind} {flags} {cfg['size']} {cfg['train']}",
+                     f"finetune.py --bank {cfg['bank']} --base {cfg['base']} --name {name}_{kind} {flags} {cfg['size']} {cfg.get('train_'+kind,cfg['train'])}",
                      script=cfg.get("train_script","runpygpu_chip.sh")))

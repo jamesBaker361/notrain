@@ -23,6 +23,11 @@ sample_size overrides the input resolution: the UNets are fully convolutional, s
 architecture runs on 64x64 faces (its bottom level becomes 2x2); pretrained weights then start from the 256px ones.
 channels (scratch only) overrides the input/output channels, e.g. the ldm-celebahq-256 UNet on the 4x32x32 latents
 of the Stable Diffusion VAE instead of its own 3x64x64 VQ latents.
+schedule_shift s (scratch only) lowers every training timestep's log-SNR by 2 log s, abar -> abar / (abar + s^2 (1 - abar)),
+the resolution shift of SD3 and simple diffusion: a latent with many more values than the schedule was tuned for
+keeps its global structure (mean colour, exposure) visible at a per-value noise level that would destroy it in a
+small one, so the unshifted net barely trains where that structure is decided. The shifted schedule is part of
+the net (its alphas_cumprod), so t_min and the timestep map, and with them every sampler, follow it.
 '''
 import json
 import math
@@ -65,15 +70,15 @@ class CrossAttnAdapter(nn.Module):
 
 class DiffusionNet(nn.Module):
     def __init__(self,base:str,init:str="pretrained",cross_attention:bool=False,token_dim:int=768,sample_size:int=None,
-                 channels:int=None):
+                 channels:int=None,schedule_shift:float=1.0):
         super().__init__()
         assert base in BASES,f"unknown base {base}, expected one of {list(BASES)}"
         spec=BASES[base]
         self.config={"base":base,"init":init,"cross_attention":cross_attention,"token_dim":token_dim,"sample_size":sample_size,
-                     "channels":channels}
+                     "channels":channels,"schedule_shift":schedule_shift}
         kwargs={"subfolder":spec["unet_subfolder"]} if spec["unet_subfolder"] else {}
         if init=="pretrained":
-            assert not channels,"channels can only change when training from scratch"
+            assert not channels and schedule_shift==1.0,"channels and the schedule can only change when training from scratch"
             self.unet=UNet2DModel.from_pretrained(base,**kwargs)
             if sample_size:
                 self.unet.register_to_config(sample_size=sample_size)
@@ -89,7 +94,9 @@ class DiffusionNet(nn.Module):
         skw={"subfolder":spec["scheduler_subfolder"]} if spec["scheduler_subfolder"] else {}
         # the training noise schedule (DDPM betas) of the checkpoint, whatever sampler it shipped with
         scheduler=DDPMScheduler.from_config(DDPMScheduler.load_config(base,**skw))
-        self.register_buffer("alphas_cumprod",scheduler.alphas_cumprod.float().clone(),persistent=False)
+        abar=scheduler.alphas_cumprod.double()
+        abar=abar/(abar+schedule_shift**2*(1-abar))
+        self.register_buffer("alphas_cumprod",abar.float(),persistent=False)
         self.clip_x0=spec["clip_x0"]
         self.adapters=nn.ModuleList()
         self._text=None
