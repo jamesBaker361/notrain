@@ -108,7 +108,8 @@ def els_denoise(z:torch.Tensor,X:torch.Tensor,t:float,P:int,log_prior:torch.Tens
     copy of every image, without materializing patches: a candidate's norm is its image's box-summed square at
     r + d, and its center X(r + d), both windows of zero-padded maps (candidates centered outside the image are
     masked out). Exact (test_els.py), at a cost that doesn't grow with P: N*(2H-1)*(2W-1) local comparisons, so
-    pass a subset of images. chunk: logits elements per step (images x rows of shifts at a time)
+    pass a subset of images. chunk: elements per step of the larger of the logits (B per candidate pixel) and the
+    candidate centers (C per candidate pixel), over images x rows of shifts at a time
     '''
     assert P%2==1,"patch size must be odd"
     B,C,H,W=z.shape
@@ -121,7 +122,8 @@ def els_denoise(z:torch.Tensor,X:torch.Tensor,t:float,P:int,log_prior:torch.Tens
     m=torch.full((B,H,W),-math.inf,device=z.device,dtype=z.dtype)
     s=torch.zeros(B,H,W,device=z.device,dtype=z.dtype)
     acc=torch.zeros(B,C,H,W,device=z.device,dtype=z.dtype)
-    per=max(1,chunk//(B*Sx*H*W))
+    # the centers matter when C > B (one sample of a 32-channel latent: 8GB of centers at the logits' budget)
+    per=max(1,chunk//(max(B,C)*Sx*H*W))
     n_chunk=min(N,per)
     rows=max(1,min(Sy,per//n_chunk))
     for n0 in range(0,N,n_chunk):
