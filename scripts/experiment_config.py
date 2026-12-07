@@ -56,6 +56,10 @@ SETTINGS={
         # the anchor with scale-matched patches, and with DINO nearer the images' own resolution
         "anchor_extra":{"p11":"--patch_size 11","p15":"--patch_size 15",
                         "r0_tau0.01_p15":"--anchor_radius 0 --anchor_tau 0.01 --patch_size 15","g112":"--dino_guide_size 112"},
+        # so 15x15 patches are this setting's pyramid wherever one is evaluated further (the text-to-image and
+        # attribution runs): those use the *_p15 runs, and keep the suffix in their names (the unsuffixed pix64 runs
+        # stay the 7x7 ones of the sweeps)
+        "headline":{"suffix":"_p15","flags":"--patch_size 15"},
         # coarsest level (the CFDM's) against 16: 4 leaves an 8x8 first patch level, 32 a single patch level at 64
         "coarse_sweep":[4,8,32],
     },
@@ -124,6 +128,13 @@ for name,cfg in SETTINGS.items():
 # the prompt, so only w 1 and 4; grids for the first 8 captions. For these closed-form runs and every net
 t2i_flags="--test_captions 2000 --grid_prompts 8 --w 1 4"
 t2i_runs=["retrieval","ls","els","cfdm","pyramid","pyramid_anchor","pyramid_anchor_r0_tau0.01"]
+
+
+def headline(cfg:dict,label:str)->tuple:
+    # the run label and extra flags of a setting's headline version of a pyramid run (its "headline": pix64's 15x15
+    # patches); other runs and settings as they are
+    h=cfg.get("headline") if label.startswith("pyramid") else None
+    return (label+h["suffix"],h["flags"]) if h else (label,"")
 # CLIP score uses a different CLIP than the one conditioning the samplers (the bank's ViT-L/14)
 # 2000 samples (FID is biased upward at small N; fid_std is its bootstrap std), and a text-alignment score from
 # outside the CLIP family (BLIP image-text matching)
