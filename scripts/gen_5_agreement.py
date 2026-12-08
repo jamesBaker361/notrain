@@ -10,6 +10,9 @@ for name in selected_settings():
     cfg=setting(name)
     nets=cfg["nets"]
     target=cfg.get("target","scratch")
+    if target not in nets:
+        # a setting without trained nets
+        continue
     run=f"agreement_{name}_{target}"
     if finished(f"outputs/{run}","agreement.json"):
         continue

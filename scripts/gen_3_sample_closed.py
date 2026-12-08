@@ -27,6 +27,9 @@ for name in selected_settings():
     # version (pix64: the *_p15 runs of the sweeps)
     main=[headline(cfg,label)[0] for label in t2i_runs]+cfg.get("t2i_extra",[])
     runs.update({f"{label}_t2i":f"{runs[label]} {t2i_flags}" for label in main if label in runs})
+    if cfg.get("only"):
+        # a setting limited to some runs, each with its text-to-image twin
+        runs={label:flags for label,flags in runs.items() if (label[:-4] if label.endswith("_t2i") else label) in cfg["only"]}
     for label,flags in runs.items():
         run=f"{name}_{label}{cfg['sharp_suffix']}"
         if finished(f"outputs/{run}"):

@@ -24,6 +24,8 @@
 #   imagenet_flux2   all 50k images of ImageNet-1k's validation split at 256px (benjamin-paine/imagenet-1k-256x256,
 #                    0.7GB; its 20GB train split is class-sorted), shuffled, the last 2k held out; set up like
 #                    celebahq_flux2 but with its own BLIP captions, CLIP tokens and prompts
+#   imagenet_pix64   the same images as pixels at 64x64 (the non-face counterpart of celebahq_pix64), for the main
+#                    closed-form methods only: no nets, no sweeps
 # the four CelebA-HQ settings share one file of CLIP token embeddings (clip_tokens.py): CLIP sees the original images whatever the space
 # trained nets per setting: the checkpoint as-is (unconditional), the checkpoint + cross-attention fine-tuned on
 # captions ("ft"), and the same architecture + cross-attention trained from scratch on our bank ("scratch")
@@ -118,6 +120,19 @@ SETTINGS["imagenet_flux2"]={
     # the 6.3GB bank is over sample.py's 4GB CPU-memory threshold, but whole-bank cfdm needs it on the GPU (24GB+ on
     # the heavy nodes)
     "cfdm_extra":"--bank_device cuda",
+}
+IMAGENET="--dataset benjamin-paine/imagenet-1k-256x256 --data_files 'data/validation-*.parquet' --shuffle --limit 50000 --holdout 2000"
+SETTINGS["imagenet_pix64"]={
+    **SETTINGS["celebahq_pix64"],
+    # the same images in the same order as imagenet_flux2 (same shuffle seed), so its captions' prompts and its
+    # CLIP token file apply (clip_tokens.py checks the rows match)
+    "embed":f"{IMAGENET} --space pixel --resolution 64",
+    "prompts":"prompts/imagenet.txt",
+    "tokens":"banks/imagenet_tokens.pt",
+    "nets":[],
+    # gen_3_sample_closed.py: only these runs (and their *_t2i): the baselines, the whole-image CFDM, and the
+    # pyramid and anchor layout at pix64's 15x15 patches
+    "only":["retrieval","wiener","ls","els","cfdm","pyramid_p15","pyramid_anchor_p15"],
 }
 # CelebAMask-HQ face-part label maps in the CelebA-HQ banks' row order (masks.py), for the pyramid's --regions;
 # one file for the four CelebA-HQ settings, which hold the same images
