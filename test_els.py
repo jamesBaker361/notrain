@@ -1,7 +1,7 @@
 import torch
 import torch.nn.functional as F
 import pytest
-from els import ideal_denoise,ls_denoise,els_denoise,r2,machine_sample,text_log_prior_from
+from els import ideal_denoise,ls_denoise,els_denoise,r2,machine_sample,text_log_prior_from,wiener_stats,wiener_denoise,wiener_sample
 
 
 @pytest.fixture
@@ -92,3 +92,40 @@ def test_text_log_prior_from_normalizes():
     c=F.normalize(torch.randn(2,4,dtype=torch.float64),dim=-1)
     lp=text_log_prior_from(c,keys,10.0)
     assert lp.shape==(2,5) and torch.allclose(lp.exp().sum(-1),torch.ones(2,dtype=torch.float64))
+
+
+def test_wiener_matches_dense(data):
+    # the low-rank Gaussian fit and filter against the dense D x D formulas
+    X,z,log_prior,_=data
+    Xf=X.flatten(1)
+    mean,evals,evecs=wiener_stats(Xf,log_prior,w=1.5)
+    p=torch.softmax(1.5*log_prior,dim=-1)
+    mu=p@Xf
+    S=((Xf-mu).T*p)@(Xf-mu)
+    assert torch.allclose(mean,mu,atol=1e-12)
+    assert torch.allclose((evecs*evals)@evecs.T,S,atol=1e-10)
+    # 7 points: rank at most 6
+    assert evals.shape[0]<=Xf.shape[0]-1
+    t=0.6
+    sigma2=((1-t)/t)**2
+    dense=mu+(z.flatten(1)/t-mu)@torch.linalg.solve(S+sigma2*torch.eye(S.shape[0],dtype=S.dtype),S)
+    assert torch.allclose(wiener_denoise(z,t,mean,evals,evecs).flatten(1),dense,atol=1e-10)
+    # no prior (or w=0): the plain mean
+    assert torch.allclose(wiener_stats(Xf)[0],Xf.mean(0),atol=1e-12)
+    assert torch.allclose(wiener_stats(Xf,log_prior,w=0)[0],Xf.mean(0),atol=1e-12)
+
+
+def test_wiener_sample_is_gaussian(data):
+    # the sampler maps noise linearly into the data's affine span, with about the data's covariance
+    X,_,_,g=data
+    Xf=X.flatten(1)
+    stats=wiener_stats(Xf)
+    z0=torch.randn(4000,Xf.shape[1],generator=g,dtype=torch.float64)
+    out=wiener_sample(z0,stats,steps=200)
+    mean,evals,evecs=stats
+    # nothing outside the span of the centered data
+    resid=(out-mean)-((out-mean)@evecs)@evecs.T
+    assert resid.abs().max()<1e-6
+    coef=(out-mean)@evecs
+    assert torch.allclose(coef.mean(0),torch.zeros_like(evals),atol=0.15*evals.max().sqrt().item())
+    assert torch.allclose(coef.var(0),evals,rtol=0.2)

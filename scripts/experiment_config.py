@@ -100,7 +100,11 @@ SETTINGS={
         "target":"shift",
         # 32x32 latents: CFDM at 8x8, 5x5 patches at 16 and 32
         "pyramid":"--coarse_size 8 --patch_size 5",
-        "patch_sweep":[3,7,9],
+        # 15: pix64's best patch size, to compare (15x15 nearly covers the 16x16 first patch level: close to copying it)
+        "patch_sweep":[3,7,9,15],
+        "anchor_extra":{"p15":"--patch_size 15"},
+        # and both on the held-out captions too (gen_3_sample_closed.py's *_t2i)
+        "t2i_extra":["pyramid_p15","pyramid_anchor_p15"],
         # against 8: 2 would leave a 4x4 first patch level, smaller than the 5x5 patches
         "coarse_sweep":[4,16],
     },
@@ -127,7 +131,7 @@ for name,cfg in SETTINGS.items():
 # the images the prompts describe (sample.py --test_captions; held-out captions from caption.py --test); w=0 ignores
 # the prompt, so only w 1 and 4; grids for the first 8 captions. For these closed-form runs and every net
 t2i_flags="--test_captions 2000 --grid_prompts 8 --w 1 4"
-t2i_runs=["retrieval","ls","els","cfdm","pyramid","pyramid_anchor","pyramid_anchor_r0_tau0.01"]
+t2i_runs=["retrieval","wiener","ls","els","cfdm","pyramid","pyramid_anchor","pyramid_anchor_r0_tau0.01"]
 
 
 def headline(cfg:dict,label:str)->tuple:

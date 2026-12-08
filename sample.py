@@ -12,6 +12,7 @@ each output row is: [top CLIP-retrieved training image | samples...] for one (pr
     prior over the top-k CLIP matches (uniformly at w=0), i.e. the CFDM's sigma -> 0, exact-score limit
 --method ls: Kamb & Ganguli's local score machine over the top-k matches (els.py)
 --method els: their equivariant local score machine, over the top --els_images matches
+--method wiener: the linear Gaussian baseline, the Wiener filter of the top-k matches' mean and covariance (els.py)
 --method pyramid --pyramid_upsample: the ablation without patch levels (the CFDM layout, bicubic-upsampled)
 the closed-form samplers live in samplers.py, shared with attribution.py
 --test_captions N: the prompts are the BLIP captions of the first N held-out images (caption.py --test), one FID

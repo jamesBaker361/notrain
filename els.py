@@ -151,6 +151,49 @@ def els_denoise(z:torch.Tensor,X:torch.Tensor,t:float,P:int,log_prior:torch.Tens
     return acc/s[:,None]
 
 
+def wiener_stats(X:torch.Tensor,log_prior:torch.Tensor=None,w:float=1.0)->tuple:
+    '''
+    the Gaussian fit N(mean, S) of the points X (n,D), each weighted softmax(w * log_prior) (uniform without a prior):
+    (mean (D,), evals (r,), evecs (D,r)) with S = evecs diag(evals) evecs^T, from the n x n Gram matrix of the
+    weighted, centered points (S has rank <= n-1), so no D x D matrix is ever built
+    '''
+    n=X.shape[0]
+    if log_prior is None or w==0:
+        p=torch.full((n,),1/n,dtype=torch.float64,device=X.device)
+    else:
+        p=torch.softmax(w*log_prior.to(X.device).double(),dim=-1)
+    Xd=X.double()
+    mean=p@Xd
+    A=p.sqrt()[:,None]*(Xd-mean)
+    # on the CPU: cuSOLVER fails on some of the cluster's GPUs
+    evals,V=torch.linalg.eigh((A@A.T).cpu())
+    keep=evals>evals.max()*1e-10
+    evals,V=evals[keep].to(X.device),V[:,keep].to(X.device)
+    evecs=(A.T@V)/evals.sqrt()
+    return mean.to(X.dtype),evals.to(X.dtype),evecs.to(X.dtype)
+
+
+def wiener_denoise(z:torch.Tensor,t:float,mean:torch.Tensor,evals:torch.Tensor,evecs:torch.Tensor)->torch.Tensor:
+    '''
+    the linear (Wiener) denoiser, the posterior mean if the data were the Gaussian N(mean, S) of wiener_stats:
+    mean + S (S + sigma_t^2 I)^-1 (z/t - mean), sigma_t = (1-t)/t the noise level of z/t; directions outside S's
+    span go to the mean
+    '''
+    sigma2=((1-t)/t)**2
+    r=(z.flatten(1)/t-mean)@evecs
+    return (mean+(r*(evals/(evals+sigma2)))@evecs.T).reshape(z.shape)
+
+
+@torch.no_grad()
+def wiener_sample(z0:torch.Tensor,stats:tuple,steps:int=10,t_min:float=1e-3)->torch.Tensor:
+    # machine_sample's Euler trajectory with the Wiener denoiser: Gaussian samples (blurry: only second-order statistics)
+    ts=torch.linspace(t_min,1.0,steps+1).tolist()
+    z=z0
+    for t,t_next in zip(ts[:-1],ts[1:]):
+        z=z+(t_next-t)*(wiener_denoise(z,t,*stats)-z)/(1-t)
+    return z
+
+
 def denoise(kind:str,z:torch.Tensor,X:torch.Tensor,t:float,P:int=None,log_prior:torch.Tensor=None,w:float=1.0,**kwargs)->torch.Tensor:
     if kind=="ideal":
         return ideal_denoise(z,X,t,log_prior,w)

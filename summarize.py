@@ -51,6 +51,10 @@ def run_label(args:dict)->str:
         return f"retrieval K{args['top_k']}"
     if args.get("method")=="ls":
         return f"ls machine K{args['top_k']}"
+    if args.get("method")=="els":
+        return f"els machine K{args.get('els_images',50)}"
+    if args.get("method")=="wiener":
+        return f"wiener K{args['top_k']}"
     # runs from removed samplers (CLIP tree, top-K node samplers) are still listed, by method and run dir
     return f"{args['method']} [{os.path.basename(os.path.normpath(args.get('output_dir','')))}]"
 

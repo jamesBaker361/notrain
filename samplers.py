@@ -11,6 +11,8 @@ the closed-form samplers over one bank, shared by sample.py and attribution.py:
     ls         Kamb & Ganguli's local score machine (els.py) over those matches
     els        their equivariant local score machine (patches from any position), over --els_images of them (its
                cost grows with every image's every shift), chosen as the pyramid chooses its patch images
+    wiener     the linear Gaussian baseline (els.py): the Wiener filter of the mean and covariance of those matches,
+               weighted by the w-sharpened prior (w=0: of --wiener_images random bank images)
 every sample of retrieval, cfdm and pyramid is an exact convex combination of training data, so generate() can
 return its exact attribution, and can run on the bank without some images (exclude): an exact leave-k-out
 counterfactual, the same sampler retrained without them
@@ -21,10 +23,10 @@ import torch
 import torch.nn.functional as F
 from cfdm import top_k_subset,sample,median_distance
 from pyramid import pyramid_sizes,downsample_flat,build_pyramid_banks,sample_pyramid,resize,anchor_layout
-from els import machine_sample,patch_schedule_from_fracs,CELEBA_PATCH_FRACS
+from els import machine_sample,patch_schedule_from_fracs,CELEBA_PATCH_FRACS,wiener_stats,wiener_sample
 from bank import encode_texts_clip,tokens_path,bank_to_pixels
 
-METHODS=["retrieval","cfdm","pyramid","ls","els"]
+METHODS=["retrieval","cfdm","pyramid","ls","els","wiener"]
 
 
 def add_sampler_args(parser):
@@ -58,6 +60,7 @@ def add_sampler_args(parser):
     parser.add_argument("--anchor_tau",type=float,default=0.05,help="pyramid --layout anchor: softmax temperature on the neighbors' cosine similarities")
     parser.add_argument("--ls_patch_fracs",type=float,nargs="+",default=None,help="ls: 10 patch sizes from noise to data as fractions of the side, applied at the noise levels of 10-step DDIM on the linear schedule (default: Lukoianov et al.'s CelebA-64 fit)")
     parser.add_argument("--els_images",type=int,default=50,help="els: images supplying patches, the best CLIP matches (w=0: uniformly random ones), as the pyramid's --patch_images")
+    parser.add_argument("--wiener_images",type=int,default=4000,help="wiener at w=0: the Gaussian is fitted to this many random bank images (the whole bank if it has fewer); at w>0 to the top-k matches")
     parser.add_argument("--ls_chunk",type=int,default=1024,help="ls: at most this many training images per chunk (fewer for big batches, for memory)")
     parser.add_argument("--attr_topk",type=int,default=8,help="pyramid attribution: bank patches kept per query patch for the per-pixel sources")
     parser.add_argument("--attr_sources",type=int,default=4,help="pyramid attribution: source pixels kept per output pixel")
@@ -181,6 +184,8 @@ class ClosedForm:
         if args.method in ["ls","els"]:
             self.ls_schedule=patch_schedule_from_fracs(args.ls_patch_fracs or CELEBA_PATCH_FRACS,self.shape[-1])
         self._banks={}
+        # the latest (prompt, w)'s Gaussian fit, for --method wiener
+        self._wiener=(None,None)
         print(f"median pairwise distance {self.scale:.4f}, sigma {self.sigma:.4f}")
 
     def prior(self,p:int,exclude:torch.Tensor=None)->torch.Tensor:
@@ -266,7 +271,7 @@ class ClosedForm:
                 with --regions); with --layout patches, "layout" is the content attribution
         '''
         args,X=self.args,self.X
-        assert not attribution or args.method not in ["ls","els"],"the ls machines have no exact attribution"
+        assert not attribution or args.method not in ["ls","els","wiener"],"the ls and wiener machines have no exact attribution"
         if seed is not None:
             self.generator.manual_seed(seed)
         N=X.shape[0]
@@ -318,6 +323,16 @@ class ClosedForm:
             out=machine_sample("els",z0,images,self.ls_schedule,args.steps,els_prior,w)
             return out.flatten(1),prior_mass,{},None
         X_w=X if sub is None else X[sub.to(X.device)]
+        if args.method=="wiener":
+            # one Gaussian per (prompt, w), kept across the FID batches; w=0 is the same for every prompt
+            key=(None if w==0 else p,w)
+            if self._wiener[0]!=key:
+                fit=X_w
+                if w==0 and N>args.wiener_images:
+                    fit=X[torch.randperm(N,generator=torch.Generator().manual_seed(args.seed))[:args.wiener_images].to(X.device)]
+                self._wiener=(key,wiener_stats(fit.to(self.device).float(),log_prior,w))
+            z0=torch.randn((n,*self.shape),generator=self.generator,device=self.device)
+            return wiener_sample(z0.flatten(1),self._wiener[1],args.steps),prior_mass,{},None
         if args.method=="ls":
             z0=torch.randn((n,*self.shape),generator=self.generator,device=self.device)
             # the ls machine holds (n, chunk, H, W) logits: shrink the chunk for big batches

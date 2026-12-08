@@ -1,4 +1,5 @@
-# stage 3 (after 1; can run alongside 2): the closed-form samplers: the retrieval baseline, Kamb & Ganguli's ls
+# stage 3 (after 1; can run alongside 2): the closed-form samplers: the retrieval baseline, the linear Gaussian
+# (Wiener) baseline, Kamb & Ganguli's ls
 # and els machines, the whole-image CFDM on the prompt's top-K CLIP matches, the pyramid's CFDM layout alone (upsampled:
 # what the patch levels add), each pyramid variant (pyramid_variants), and the patch size / fold / patch image sweep
 # where it's cheap (pyramid_sweep)
@@ -9,6 +10,9 @@ for name in selected_settings():
     cfg=setting(name)
     # the baseline: training images drawn from the prompt's top matches (what sigma -> 0 collapses to)
     runs={"retrieval":"--method retrieval --top_k 1000"}
+    if cfg.get("cfdm",True):
+        # the Gaussian fit of the same matches (needs them on the GPU together, like the whole-image CFDM)
+        runs["wiener"]="--method wiener --top_k 1000 --steps 10"
     if cfg.get("ls",True):
         runs["ls"]="--method ls --top_k 1000 --steps 10"
         # the equivariant machine, over the 50 best matches (the pyramid's patch images)
@@ -21,7 +25,7 @@ for name in selected_settings():
         runs[variant]=f"--method pyramid {cfdm_flags} --pyramid_steps 10 {cfg.get('pyramid','')} --tokens {cfg['tokens']} {flags}"
     # the main ones again on the held-out captions (text-to-image FID), the pyramids in the setting's headline
     # version (pix64: the *_p15 runs of the sweeps)
-    main=[headline(cfg,label)[0] for label in t2i_runs]
+    main=[headline(cfg,label)[0] for label in t2i_runs]+cfg.get("t2i_extra",[])
     runs.update({f"{label}_t2i":f"{runs[label]} {t2i_flags}" for label in main if label in runs})
     for label,flags in runs.items():
         run=f"{name}_{label}{cfg['sharp_suffix']}"
