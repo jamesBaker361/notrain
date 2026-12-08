@@ -25,7 +25,8 @@ The layout can come from a single anchor image instead of the CFDM (anchor_layou
 the prompt's prior, whose every DINO token is replaced by a softmax(cos / tau) average of its k nearest tokens
 among the other patch images, within a few cells of its own position. The same weights average those tokens'
 coarse pixels into the coarsest level and their features into the first DINO level's query descriptors, so
-the anchor gives the arrangement and none of the pixels.
+the anchor gives the layout its arrangement and none of its pixels. The patch levels above are not restricted:
+an anchor that is also one of the patch images can supply patches there like any other (only --regions bars it).
 
 With face-part label maps (CelebAMask-HQ, masks.py), every patch takes its center pixel's class, and each query
 patch only looks at bank patches of its own class in an anchor's label map (nose queries see nose patches), and

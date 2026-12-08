@@ -9,3 +9,5 @@ weights/
 compare/
 *.ipynb
 .ipynb_checkpoints/
+results_package/
+results_package.tgz
