@@ -4,7 +4,8 @@
 # what the patch levels add), each pyramid variant (pyramid_variants), and the patch size / fold / patch image sweep
 # where it's cheap (pyramid_sweep)
 # usage: python scripts/gen_3_sample_closed.py [setting ...] | bash
-from experiment_config import selected_settings,setting,sbatch,finished,metrics,cfdm_flags,pyramid_variants,pyramid_sweep,t2i_flags,t2i_runs,headline
+import sys
+from experiment_config import selected_settings,setting,has_captions,sbatch,finished,metrics,cfdm_flags,pyramid_variants,pyramid_sweep,t2i_flags,t2i_runs,headline
 
 for name in selected_settings():
     cfg=setting(name)
@@ -25,8 +26,13 @@ for name in selected_settings():
         runs[variant]=f"--method pyramid {cfdm_flags} --pyramid_steps 10 {cfg.get('pyramid','')} --tokens {cfg['tokens']} {flags}"
     # the main ones again on the held-out captions (text-to-image FID), the pyramids in the setting's headline
     # version (pix64: the *_p15 runs of the sweeps)
-    main=[headline(cfg,label)[0] for label in t2i_runs]+cfg.get("t2i_extra",[])
-    runs.update({f"{label}_t2i":f"{runs[label]} {t2i_flags}" for label in main if label in runs})
+    # (only once the bank has the held-out captions: caption.py --test, gen_1_build.py; settings without a holdout
+    # never get them, and their *_t2i jobs would fail)
+    if has_captions(cfg["bank"],"captions_test"):
+        main=[headline(cfg,label)[0] for label in t2i_runs]+cfg.get("t2i_extra",[])
+        runs.update({f"{label}_t2i":f"{runs[label]} {t2i_flags}" for label in main if label in runs})
+    else:
+        print(f"# {name}: no held-out captions in {cfg['bank']} (yet): no *_t2i runs",file=sys.stderr)
     if cfg.get("only"):
         # a setting limited to some runs, each with its text-to-image twin
         runs={label:flags for label,flags in runs.items() if (label[:-4] if label.endswith("_t2i") else label) in cfg["only"]}
