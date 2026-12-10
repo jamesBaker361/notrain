@@ -13,6 +13,7 @@ re-running is safe: a run whose checkpoint already reached --max_steps exits imm
 usage: sbatch runpygpu_chip.sh finetune.py --bank banks/cifar10_pix32.pt --base google/ddpm-cifar10-32 --init pretrained --cross_attention --name cifar10_ft
 '''
 import os
+import sys
 import argparse
 import time
 import copy
@@ -118,10 +119,18 @@ def main(args):
 
     def save(step:int):
         if accelerator.is_main_process:
+            # two jobs on the same run (a requeued one still alive beside its resubmission) would overwrite each
+            # other's checkpoints: the one behind stops instead of replacing a later one
+            if os.path.exists(meta_path) and not args.overwrite:
+                with open(meta_path) as f:
+                    ahead=json.load(f).get("step",0)
+                if ahead>step:
+                    print(f"{save_subdir} already holds step {ahead} (another job on this run?): not saving step {step}, stopping",flush=True)
+                    sys.exit(1)
             accelerator.unwrap_model(model).save(os.path.join(save_subdir,"model"),{**meta,"step":step})
             ema.save(os.path.join(save_subdir,"ema"),{**meta,"step":step})
             torch.save({"optimizer":optimizer.state_dict(),"scheduler":scheduler.state_dict(),"step":step},state_path)
-            print(f"saved step {step} to {save_subdir}")
+            print(f"saved step {step} to {save_subdir}",flush=True)
 
     step=0
     if not args.overwrite and os.path.exists(state_path):
@@ -132,7 +141,7 @@ def main(args):
         optimizer.load_state_dict(state["optimizer"])
         scheduler.load_state_dict(state["scheduler"])
         step=state["step"]
-        print(f"resuming {save_subdir} from step {step}")
+        print(f"resuming {save_subdir} from step {step}",flush=True)
     start=time.time()
     loss_buffer=[]
     while step<args.max_steps:
@@ -163,7 +172,7 @@ def main(args):
             step+=1
             if step%args.log_every==0:
                 mean_loss=sum(loss_buffer)/len(loss_buffer)
-                accelerator.print(f"\t step {step} loss {mean_loss:.4f} elapsed {time.time()-start:.0f}s")
+                accelerator.print(f"\t step {step} loss {mean_loss:.4f} elapsed {time.time()-start:.0f}s",flush=True)
                 accelerator.log({"loss":mean_loss,"lr":scheduler.get_last_lr()[0]},step=step)
                 loss_buffer=[]
             if step%args.save_every==0:
