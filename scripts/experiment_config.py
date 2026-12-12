@@ -130,6 +130,8 @@ SETTINGS["imagenet_pix64"]={
     "prompts":"prompts/imagenet.txt",
     "tokens":"banks/imagenet_tokens.pt",
     "nets":[],
+    # the anchor layout at 15x15 ran out of memory on a 10.5GB g20 GPU (patch level + DINO): the bigger nodes
+    "sample_script":"runpygpu_chip_heavy.sh",
     # gen_3_sample_closed.py: only these runs (and their *_t2i): the baselines, the whole-image CFDM, and the
     # pyramid and anchor layout at pix64's 15x15 patches
     "only":["retrieval","wiener","ls","els","cfdm","pyramid_p15","pyramid_anchor_p15"],
