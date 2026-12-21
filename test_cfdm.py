@@ -1,7 +1,7 @@
 import math
 import torch
 import pytest
-from cfdm import text_log_prior,top_k_subset,k_t,score,velocity,initial_sample,sample
+from cfdm import text_log_prior,top_k_subset,k_t,score,velocity,initial_sample,sample,kde_denoise,kde_sample
 
 
 def mixture_log_density(z,X,t,log_prior):
@@ -112,3 +112,36 @@ def test_sample_weights_are_exact(setup):
     assert torch.allclose(out,weights@X,atol=1e-5)
     plain=sample(5,X,None,w=0,sigma=0.1,M=3,steps=10,generator=torch.Generator().manual_seed(0))
     assert torch.allclose(out,plain,atol=1e-6)
+
+
+def test_kde_score_matches_autograd():
+    # kde_denoise is Tweedie's mean of the noised KDE conditional: (D - x)/s^2 is the gradient of its log density
+    g=torch.Generator().manual_seed(1)
+    Xn,log_w=torch.randn(6,4,generator=g,dtype=torch.float64),torch.randn(6,generator=g,dtype=torch.float64)
+    x=torch.randn(3,4,generator=g,dtype=torch.float64,requires_grad=True)
+    s,sx=0.7,0.3
+    v=s*s+sx*sx
+    logp=torch.logsumexp(log_w-(x[:,None]-Xn[None]).pow(2).sum(-1)/(2*v),dim=-1).sum()
+    grad,=torch.autograd.grad(logp,x)
+    D=kde_denoise(x.detach(),Xn,Xn.pow(2).sum(-1),log_w,s,sx)
+    assert torch.allclose((D-x.detach())/s**2,grad,atol=1e-10)
+
+
+def test_kde_samples_the_kde():
+    # one state: the exact ODE ends on N(x_1, sigma_x^2) (in the [-1,1]-normalized coordinates: here scale 1)
+    X=torch.tensor([[1.0,-1.0],[-1.0,1.0]])
+    log_w=torch.tensor([0.0,-1e4])
+    out=kde_sample(torch.randn(4000,2,generator=torch.Generator().manual_seed(2)),X,log_w,sigma_x=0.1,steps=60)
+    assert torch.allclose(out.mean(0),X[0],atol=0.01)
+    assert torch.allclose(out.std(0),torch.full((2,),0.1),atol=0.01)
+
+
+def test_kde_without_bandwidth_retrieves_by_weight():
+    # sigma_x = 0: every sample lands on a state, chosen in proportion to the measurement weights
+    X=torch.tensor([[1.0,0.0],[0.0,1.0],[-1.0,-1.0]])
+    probs=torch.tensor([0.6,0.3,0.1])
+    out=kde_sample(torch.randn(3000,2,generator=torch.Generator().manual_seed(3)),X,probs.log(),sigma_x=0.0,steps=60)
+    d=torch.cdist(out,X)
+    assert d.min(1).values.max()<1e-2
+    share=torch.bincount(d.argmin(1),minlength=3).float()/len(out)
+    assert torch.allclose(share,probs,atol=0.04)

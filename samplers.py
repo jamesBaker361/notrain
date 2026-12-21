@@ -13,6 +13,9 @@ the closed-form samplers over one bank, shared by sample.py and attribution.py:
                cost grows with every image's every shift), chosen as the pyramid chooses its patch images
     wiener     the linear Gaussian baseline (els.py): the Wiener filter of the mean and covariance of those matches,
                weighted by the w-sharpened prior (w=0: of --wiener_images random bank images)
+    kde        Binder, Dasgupta & Oberai's closed-form conditional diffusion (cfdm.kde_sample): a kernel density
+               estimate of (image, CLIP image embedding) pairs conditioned on the prompt's CLIP text embedding,
+               bandwidths --kde_sigma_x and --kde_sigma_y, over the same matches (w=0: the whole bank)
 every sample of retrieval, cfdm and pyramid is an exact convex combination of training data, so generate() can
 return its exact attribution, and can run on the bank without some images (exclude): an exact leave-k-out
 counterfactual, the same sampler retrained without them
@@ -21,12 +24,12 @@ import os
 import math
 import torch
 import torch.nn.functional as F
-from cfdm import top_k_subset,sample,median_distance
+from cfdm import top_k_subset,sample,median_distance,kde_sample
 from pyramid import pyramid_sizes,downsample_flat,build_pyramid_banks,sample_pyramid,resize,anchor_layout
 from els import machine_sample,patch_schedule_from_fracs,CELEBA_PATCH_FRACS,wiener_stats,wiener_sample
 from bank import encode_texts_clip,tokens_path,bank_to_pixels
 
-METHODS=["retrieval","cfdm","pyramid","ls","els","wiener"]
+METHODS=["retrieval","cfdm","pyramid","ls","els","wiener","kde"]
 
 
 def add_sampler_args(parser):
@@ -61,6 +64,9 @@ def add_sampler_args(parser):
     parser.add_argument("--ls_patch_fracs",type=float,nargs="+",default=None,help="ls: 10 patch sizes from noise to data as fractions of the side, applied at the noise levels of 10-step DDIM on the linear schedule (default: Lukoianov et al.'s CelebA-64 fit)")
     parser.add_argument("--els_images",type=int,default=50,help="els: images supplying patches, the best CLIP matches (w=0: uniformly random ones), as the pyramid's --patch_images")
     parser.add_argument("--wiener_images",type=int,default=4000,help="wiener at w=0: the Gaussian is fitted to this many random bank images (the whole bank if it has fewer); at w>0 to the top-k matches")
+    parser.add_argument("--kde_sigma_x",type=float,default=0.05,help="kde: the state kernel's bandwidth, on the matches centered and scaled to [-1,1] (samples are a match plus N(0, sigma_x^2) noise there; 0: retrieval)")
+    parser.add_argument("--kde_sigma_y",type=float,default=0.1,help="kde: the measurement kernel's bandwidth on unit CLIP embeddings (0.1: CLIP's own temperature, the other methods' prior)")
+    parser.add_argument("--kde_sigma_max",type=float,default=80.0,help="kde: sigma(1), the noise level sampling starts from")
     parser.add_argument("--ls_chunk",type=int,default=1024,help="ls: at most this many training images per chunk (fewer for big batches, for memory)")
     parser.add_argument("--attr_topk",type=int,default=8,help="pyramid attribution: bank patches kept per query patch for the per-pixel sources")
     parser.add_argument("--attr_sources",type=int,default=4,help="pyramid attribution: source pixels kept per output pixel")
@@ -145,7 +151,7 @@ class ClosedForm:
         assert args.method in METHODS,args.method
         self.args,self.bank,self.X,self.T,self.log_priors,self.device=args,bank,X,T,log_priors,device
         self.shape=bank["shape"]
-        if X.device.type!=torch.device(device).type and args.method=="cfdm":
+        if X.device.type!=torch.device(device).type and args.method in ["cfdm","kde"]:
             raise ValueError("whole-bank cfdm needs the bank on the GPU; use --method pyramid or --bank_device cuda")
         # typical distance between bank points: sets the smoothing and normalizes the copy metric
         self.generator=torch.Generator(device=device).manual_seed(args.seed)
@@ -271,7 +277,7 @@ class ClosedForm:
                 with --regions); with --layout patches, "layout" is the content attribution
         '''
         args,X=self.args,self.X
-        assert not attribution or args.method not in ["ls","els","wiener"],"the ls and wiener machines have no exact attribution"
+        assert not attribution or args.method not in ["ls","els","wiener","kde"],"the ls, wiener and kde samplers have no exact attribution"
         if seed is not None:
             self.generator.manual_seed(seed)
         N=X.shape[0]
@@ -333,6 +339,14 @@ class ClosedForm:
                 self._wiener=(key,wiener_stats(fit.to(self.device).float(),log_prior,w))
             z0=torch.randn((n,*self.shape),generator=self.generator,device=self.device)
             return wiener_sample(z0.flatten(1),self._wiener[1],args.steps),prior_mass,{},None
+        if args.method=="kde":
+            # the measurement kernel: log g_{sigma_y}(y_hat - y_i) = cos / sigma_y^2 + const, and the prior is
+            # logit_scale * cos + const, so rescale it (w sharpens it like the other methods' w; w=1 is the KDE's
+            # exact conditional)
+            log_w=None if log_prior is None else w*log_prior/(self.bank["logit_scale"]*args.kde_sigma_y**2)
+            z0=torch.randn((n,X_w.shape[1]),generator=self.generator,device=self.device)
+            out=kde_sample(z0,X_w.to(self.device),log_w,args.kde_sigma_x,args.steps,args.kde_sigma_max)
+            return out,prior_mass,{},None
         if args.method=="ls":
             z0=torch.randn((n,*self.shape),generator=self.generator,device=self.device)
             # the ls machine holds (n, chunk, H, W) logits: shrink the chunk for big batches

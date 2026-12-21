@@ -14,6 +14,14 @@ for name in selected_settings():
     if cfg.get("cfdm",True):
         # the Gaussian fit of the same matches (needs them on the GPU together, like the whole-image CFDM)
         runs["wiener"]="--method wiener --top_k 1000 --steps 10"
+        # Binder et al.'s closed-form conditional diffusion (KDE of image / CLIP-embedding pairs), at the default
+        # bandwidths and, where cheap enough, a grid over them as they tune theirs (kde_sweep)
+        kde=f"--method kde --top_k 1000 --steps 50 {cfg.get('cfdm_extra','')}"
+        runs["kde"]=kde
+        for sx in cfg.get("kde_sweep",{}).get("sigma_x",[]):
+            runs[f"kde_sx{sx}"]=f"{kde} --kde_sigma_x {sx}"
+        for sy in cfg.get("kde_sweep",{}).get("sigma_y",[]):
+            runs[f"kde_sy{sy}"]=f"{kde} --kde_sigma_y {sy}"
     if cfg.get("ls",True):
         runs["ls"]="--method ls --top_k 1000 --steps 10"
         # the equivariant machine, over the 50 best matches (the pyramid's patch images)

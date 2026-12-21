@@ -152,3 +152,61 @@ def median_distance(X:torch.Tensor,n_probe:int=512,generator:torch.Generator=Non
     probe=X[idx.to(X.device)].float()
     pair=torch.cdist(probe,probe)
     return pair[pair>0].median().item()
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Binder, Dasgupta & Oberai 2026 (arXiv:2603.21291), "Closed-form conditional diffusion models for data
+# assimilation": a kernel density estimate of the joint density of states x_i and their measurements y_i,
+#     pi(x, y) ~ 1/N sum_i g_{sigma_x}(x - x_i) g_{sigma_y}(y - y_i),
+# whose conditional pi(x | y_hat) noised by the variance-exploding process x + sigma(t) eps has the exact score
+#     s(x, t | y_hat) = sum_i wbar_i (x_i - x) / sigma_bar^2,   sigma_bar^2 = sigma(t)^2 + sigma_x^2,
+#     wbar_i = softmax_i( log g_{sigma_y}(y_hat - y_i) - ||x - x_i||^2 / (2 sigma_bar^2) )      (their Eqs. 15-17)
+# integrated from x ~ N(0, sigma_max^2 I) to sigma = 0 (their Eq. 11, the probability-flow ODE), on data centered
+# and scaled to [-1, 1] (Sec. 3.3), with the bandwidths on that scale. Here the measurement of an image is its CLIP
+# image embedding and the observation the prompt's CLIP text embedding: for unit vectors
+# log g_{sigma_y}(y_hat - y_i) = cos(y_hat, y_i) / sigma_y^2 + const, i.e. the CLIP prior at temperature
+# sigma_y^2 (CLIP's own logit scale 100 is sigma_y = 0.1). Their integrator is scipy's adaptive RK45; this one is
+# Heun on Karras et al.'s sigma grid.
+# The exact ODE ends on the KDE itself: a sample is a training image drawn from the weights plus N(0, sigma_x^2)
+# noise (sigma_x = 0: retrieval), which is what it adds as a baseline: the closed-form conditional model with
+# measurement-space conditioning and no generalization mechanism of its own.
+
+def kde_denoise(x:torch.Tensor,Xn:torch.Tensor,x_sq:torch.Tensor,log_w:torch.Tensor,s:float,sigma_x:float)->torch.Tensor:
+    '''
+    E[x_0 | x_s = x] under the KDE (normalized coordinates): per component i, x_0 | x ~ N(x_i + c (x - x_i), ...)
+    with c = sigma_x^2 / sigma_bar^2, so the mean is m + c (x - m), m = sum_i wbar_i x_i; Tweedie: the score is
+    (that - x) / s^2, the same as their Eq. 16
+    '''
+    v=s*s+sigma_x*sigma_x
+    logits=-(x.pow(2).sum(-1,keepdim=True)-2*x@Xn.T+x_sq[None])/(2*v)
+    if log_w is not None:
+        logits=logits+log_w[None]
+    m=torch.softmax(logits,dim=-1)@Xn
+    return m+(sigma_x*sigma_x/v)*(x-m)
+
+
+@torch.no_grad()
+def kde_sample(z0:torch.Tensor,X:torch.Tensor,log_w:torch.Tensor=None,sigma_x:float=0.05,steps:int=50,
+               sigma_max:float=80.0,sigma_min:float=1e-3,rho:float=7.0)->torch.Tensor:
+    '''
+    z0: (n,D) standard normal noise; X: (N,D) the states (training points); log_w: (N,) the measurement kernel's log
+    weights log g_{sigma_y}(y_hat - y_i) (None: unconditional); returns (n,D) samples in X's coordinates
+    '''
+    X=X.float()
+    mean=X.mean(0)
+    scale=(X-mean).abs().max().clamp_min(1e-8)
+    Xn=(X-mean)/scale
+    x_sq=Xn.pow(2).sum(-1)
+    log_w=None if log_w is None else log_w.float()
+    i=torch.arange(steps,dtype=torch.float64)
+    sig=(sigma_max**(1/rho)+i/max(steps-1,1)*(sigma_min**(1/rho)-sigma_max**(1/rho)))**rho
+    sig=sig.tolist()+[0.0]
+    x=z0.float()*sigma_max
+    for s,s_next in zip(sig[:-1],sig[1:]):
+        d=(x-kde_denoise(x,Xn,x_sq,log_w,s,sigma_x))/s
+        x_next=x+(s_next-s)*d
+        if s_next>0:
+            d_next=(x_next-kde_denoise(x_next,Xn,x_sq,log_w,s_next,sigma_x))/s_next
+            x_next=x+(s_next-s)*(d+d_next)/2
+        x=x_next
+    return x*scale+mean

@@ -68,6 +68,9 @@ SETTINGS={
         # 21x21 and 31x31 patch banks (2.4GB at 31) would not fit beside DINO on the 10.5GB g20 GPUs (15x15 already
         # didn't for imagenet_pix64): the bigger nodes, for what's left to run
         "sample_script":"runpygpu_chip_heavy.sh",
+        # Binder et al.'s KDE baseline: its bandwidths around the defaults (sigma_x 0.05 on the [-1,1] scale,
+        # sigma_y 0.1 = CLIP's temperature), as they grid-search theirs
+        "kde_sweep":{"sigma_x":[0,0.02,0.1,0.2],"sigma_y":[0.05,0.2]},
         # the baselines' patch sizes, as swept as the pyramid's: ls/els with larger schedules (LS_SCHEDULES)
         "ls_schedules":["floor15","x2"],
         "els_schedules":["floor15","x2"],
@@ -114,6 +117,8 @@ SETTINGS={
         "pyramid":"--coarse_size 8 --patch_size 5",
         # 15: pix64's best patch size, to compare (15x15 nearly covers the 16x16 first patch level: close to copying it)
         "patch_sweep":[3,7,9,15],
+        # Binder et al.'s KDE baseline's bandwidths (as celebahq_pix64)
+        "kde_sweep":{"sigma_x":[0,0.02,0.1,0.2],"sigma_y":[0.05,0.2]},
         "anchor_extra":{"p15":"--patch_size 15"},
         # and both on the held-out captions too (gen_3_sample_closed.py's *_t2i)
         "t2i_extra":["pyramid_p15","pyramid_anchor_p15"],
@@ -145,7 +150,7 @@ SETTINGS["imagenet_pix64"]={
     # gen_3_sample_closed.py: only these runs (and their *_t2i): the baselines, the whole-image CFDM, and the
     # pyramid and anchor layout at pix64's 15x15 patches; then 7x7 (unsuffixed) and 11x11, whether its gap to
     # celebahq_pix64 is the patch size, and ls with the larger schedules (els: two days a run, CelebA only)
-    "only":["retrieval","wiener","ls","els","cfdm","pyramid_p15","pyramid_anchor_p15","pyramid","pyramid_anchor",
+    "only":["retrieval","wiener","kde","ls","els","cfdm","pyramid_p15","pyramid_anchor_p15","pyramid","pyramid_anchor",
             "pyramid_p11","pyramid_anchor_p11","ls_floor15","ls_x2"],
 }
 # CelebAMask-HQ face-part label maps in the CelebA-HQ banks' row order (masks.py), for the pyramid's --regions;
@@ -165,7 +170,7 @@ t2i_flags="--test_captions 2000 --grid_prompts 8 --w 1 4"
 # the pyramid's headline size), or every size doubled (capped at the whole image); sample.py --ls_patch_fracs
 CELEBA_PATCH_FRACS=[64/64,64/64,45/64,25/64,17/64,17/64,9/64,7/64,5/64,3/64]
 LS_SCHEDULES={"floor15":[max(f,15/64) for f in CELEBA_PATCH_FRACS],"x2":[min(1.0,2*f) for f in CELEBA_PATCH_FRACS]}
-t2i_runs=["retrieval","wiener","ls","els","cfdm","pyramid","pyramid_anchor","pyramid_anchor_r0_tau0.01"]
+t2i_runs=["retrieval","wiener","kde","ls","els","cfdm","pyramid","pyramid_anchor","pyramid_anchor_r0_tau0.01"]
 
 
 def headline(cfg:dict,label:str)->tuple:
