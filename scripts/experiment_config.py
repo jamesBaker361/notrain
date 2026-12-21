@@ -50,13 +50,14 @@ SETTINGS={
         "train":"--batch_size 64 --gradient_checkpointing --max_steps 100000",
         # the 256px checkpoint as-is doesn't apply to 64px inputs
         "nets":["ft","scratch"],
-        # plain pyramid sweep against the 7x7 default (pyramid_sweep)
-        "patch_sweep":[3,5,11,15],
+        # plain pyramid sweep against the 7x7 default (pyramid_sweep); FID was still falling steeply at 15 with ~2%
+        # copies, so 21 and 31 (31 nearly covers the 32x32 first patch level: where it should turn into copying)
+        "patch_sweep":[3,5,11,15,21,31],
         # why the CFDM beats the anchor layout here but not in FLUX.2 space: 7x7 pixel patches (3 channels) are too
         # small to stay consistent (the plain pyramid goes from 104 FID at p7 to 53 at p15; FLUX.2's 5x5 latent patches
         # are 16% of the side, p11 here), and DINO sees 64px images upsampled to 224 (radius 0 helps here, hurts there):
         # the anchor with scale-matched patches, and with DINO nearer the images' own resolution
-        "anchor_extra":{"p11":"--patch_size 11","p15":"--patch_size 15",
+        "anchor_extra":{"p11":"--patch_size 11","p15":"--patch_size 15","p21":"--patch_size 21","p31":"--patch_size 31",
                         "r0_tau0.01_p15":"--anchor_radius 0 --anchor_tau 0.01 --patch_size 15","g112":"--dino_guide_size 112"},
         # so 15x15 patches are this setting's pyramid wherever one is evaluated further (the text-to-image and
         # attribution runs): those use the *_p15 runs, and keep the suffix in their names (the unsuffixed pix64 runs
@@ -64,6 +65,15 @@ SETTINGS={
         "headline":{"suffix":"_p15","flags":"--patch_size 15"},
         # coarsest level (the CFDM's) against 16: 4 leaves an 8x8 first patch level, 32 a single patch level at 64
         "coarse_sweep":[4,8,32],
+        # 21x21 and 31x31 patch banks (2.4GB at 31) would not fit beside DINO on the 10.5GB g20 GPUs (15x15 already
+        # didn't for imagenet_pix64): the bigger nodes, for what's left to run
+        "sample_script":"runpygpu_chip_heavy.sh",
+        # the baselines' patch sizes, as swept as the pyramid's: ls/els with larger schedules (LS_SCHEDULES)
+        "ls_schedules":["floor15","x2"],
+        "els_schedules":["floor15","x2"],
+        # on the held-out captions too: the patch-size curve (7x7 is the unsuffixed runs) and the baselines' schedules
+        "t2i_extra":["pyramid","pyramid_anchor","pyramid_p11","pyramid_anchor_p11","pyramid_p21","pyramid_anchor_p21",
+                     "pyramid_p31","pyramid_anchor_p31","ls_floor15","ls_x2","els_floor15","els_x2"],
     },
     "celebahq_pix256":{
         # 28000 x 196608 pixels: stored in float16 (11GB) and kept in CPU memory by sample.py/agreement.py
@@ -133,8 +143,10 @@ SETTINGS["imagenet_pix64"]={
     # the anchor layout at 15x15 ran out of memory on a 10.5GB g20 GPU (patch level + DINO): the bigger nodes
     "sample_script":"runpygpu_chip_heavy.sh",
     # gen_3_sample_closed.py: only these runs (and their *_t2i): the baselines, the whole-image CFDM, and the
-    # pyramid and anchor layout at pix64's 15x15 patches
-    "only":["retrieval","wiener","ls","els","cfdm","pyramid_p15","pyramid_anchor_p15"],
+    # pyramid and anchor layout at pix64's 15x15 patches; then 7x7 (unsuffixed) and 11x11, whether its gap to
+    # celebahq_pix64 is the patch size, and ls with the larger schedules (els: two days a run, CelebA only)
+    "only":["retrieval","wiener","ls","els","cfdm","pyramid_p15","pyramid_anchor_p15","pyramid","pyramid_anchor",
+            "pyramid_p11","pyramid_anchor_p11","ls_floor15","ls_x2"],
 }
 # CelebAMask-HQ face-part label maps in the CelebA-HQ banks' row order (masks.py), for the pyramid's --regions;
 # one file for the four CelebA-HQ settings, which hold the same images
@@ -148,6 +160,11 @@ for name,cfg in SETTINGS.items():
 # the images the prompts describe (sample.py --test_captions; held-out captions from caption.py --test); w=0 ignores
 # the prompt, so only w 1 and 4; grids for the first 8 captions. For these closed-form runs and every net
 t2i_flags="--test_captions 2000 --grid_prompts 8 --w 1 4"
+# ls/els patch-size schedules: Lukoianov et al.'s CelebA-64 fit (els.CELEBA_PATCH_FRACS, the default: fractions of
+# the side over the 10 steps, whole image -> 3/64 at the end), with no patch below 15/64 of the side (pix64: 15x15,
+# the pyramid's headline size), or every size doubled (capped at the whole image); sample.py --ls_patch_fracs
+CELEBA_PATCH_FRACS=[64/64,64/64,45/64,25/64,17/64,17/64,9/64,7/64,5/64,3/64]
+LS_SCHEDULES={"floor15":[max(f,15/64) for f in CELEBA_PATCH_FRACS],"x2":[min(1.0,2*f) for f in CELEBA_PATCH_FRACS]}
 t2i_runs=["retrieval","wiener","ls","els","cfdm","pyramid","pyramid_anchor","pyramid_anchor_r0_tau0.01"]
 
 

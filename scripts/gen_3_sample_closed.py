@@ -5,7 +5,7 @@
 # where it's cheap (pyramid_sweep)
 # usage: python scripts/gen_3_sample_closed.py [setting ...] | bash
 import sys
-from experiment_config import selected_settings,setting,has_captions,sbatch,finished,metrics,cfdm_flags,pyramid_variants,pyramid_sweep,t2i_flags,t2i_runs,headline
+from experiment_config import selected_settings,setting,has_captions,sbatch,finished,metrics,cfdm_flags,pyramid_variants,pyramid_sweep,t2i_flags,t2i_runs,headline,LS_SCHEDULES
 
 for name in selected_settings():
     cfg=setting(name)
@@ -18,6 +18,10 @@ for name in selected_settings():
         runs["ls"]="--method ls --top_k 1000 --steps 10"
         # the equivariant machine, over the 50 best matches (the pyramid's patch images)
         runs["els"]="--method els --top_k 1000 --steps 10 --els_images 50"
+        # the same with larger patch-size schedules (LS_SCHEDULES), where the setting asks
+        fracs=lambda label:" ".join(f"{f:.6f}" for f in LS_SCHEDULES[label])
+        runs.update({f"ls_{label}":f"{runs['ls']} --ls_patch_fracs {fracs(label)}" for label in cfg.get("ls_schedules",[])})
+        runs.update({f"els_{label}":f"{runs['els']} --ls_patch_fracs {fracs(label)}" for label in cfg.get("els_schedules",[])})
     if cfg.get("cfdm",True):
         runs["cfdm"]=f"--method cfdm {cfdm_flags} {cfg.get('cfdm_extra','')}"
     runs["cfdm_upsample"]=f"--method pyramid --pyramid_upsample {cfdm_flags} {cfg.get('pyramid','')}"
