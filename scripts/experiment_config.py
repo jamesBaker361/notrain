@@ -121,7 +121,11 @@ SETTINGS={
         "kde_sweep":{"sigma_x":[0,0.02,0.1,0.2],"sigma_y":[0.05,0.2]},
         "anchor_extra":{"p15":"--patch_size 15"},
         # and both on the held-out captions too (gen_3_sample_closed.py's *_t2i)
-        "t2i_extra":["pyramid_p15","pyramid_anchor_p15"],
+        "t2i_extra":["pyramid_p15","pyramid_anchor_p15","ls_x2","els_x2"],
+        # ls/els with every patch size doubled (LS_SCHEDULES), celebahq_pix64's best schedule for both, so each
+        # baseline is compared at its best
+        "ls_schedules":["x2"],
+        "els_schedules":["x2"],
         # against 8: 2 would leave a 4x4 first patch level, smaller than the 5x5 patches
         "coarse_sweep":[4,16],
     },
@@ -149,9 +153,10 @@ SETTINGS["imagenet_pix64"]={
     "sample_script":"runpygpu_chip_heavy.sh",
     # gen_3_sample_closed.py: only these runs (and their *_t2i): the baselines, the whole-image CFDM, and the
     # pyramid and anchor layout at pix64's 15x15 patches; then 7x7 (unsuffixed) and 11x11, whether its gap to
-    # celebahq_pix64 is the patch size, and ls with the larger schedules (els: two days a run, CelebA only)
+    # celebahq_pix64 is the patch size, ls with the larger schedules, and els with the doubled one only (two days a
+    # run; x2 was celebahq_pix64's best for both)
     "only":["retrieval","wiener","kde","ls","els","cfdm","pyramid_p15","pyramid_anchor_p15","pyramid","pyramid_anchor",
-            "pyramid_p11","pyramid_anchor_p11","ls_floor15","ls_x2"],
+            "pyramid_p11","pyramid_anchor_p11","ls_floor15","ls_x2","els_x2"],
 }
 # CelebAMask-HQ face-part label maps in the CelebA-HQ banks' row order (masks.py), for the pyramid's --regions;
 # one file for the four CelebA-HQ settings, which hold the same images
