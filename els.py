@@ -12,6 +12,11 @@ ls_denoise:    local score machine. Each output pixel is the posterior mean of t
 els_denoise:   equivariant local score machine. Same, but candidates are P x P patches from every
                position of every (candidate) training image (computed as ls over every shifted copy)
 patches are zero-padded at the borders, like a conv net with zero padding.
+wiener_*:      the linear (Gaussian) denoiser, the Wiener filter of the data's mean and covariance
+locality_*:    Lukoianov et al.'s analytical denoiser ("Locality in image diffusion models emerges from data
+               statistics", NeurIPS 2025): each output coordinate is a posterior mean over training images like ls's,
+               but compared only on its own mask, the Wiener filter's row for it binarized (data-driven, per-pixel
+               locality instead of square patches, no translations)
 X: (N,C,H,W) training latents, z: (B,C,H,W), log_prior: (N,) or (B,N) over training images.
 '''
 import math
@@ -151,26 +156,49 @@ def els_denoise(z:torch.Tensor,X:torch.Tensor,t:float,P:int,log_prior:torch.Tens
     return acc/s[:,None]
 
 
-def wiener_stats(X:torch.Tensor,log_prior:torch.Tensor=None,w:float=1.0)->tuple:
+def wiener_stats(X:torch.Tensor,log_prior:torch.Tensor=None,w:float=1.0,device=None,chunk:int=1024)->tuple:
     '''
     the Gaussian fit N(mean, S) of the points X (n,D), each weighted softmax(w * log_prior) (uniform without a prior):
-    (mean (D,), evals (r,), evecs (D,r)) with S = evecs diag(evals) evecs^T, from the n x n Gram matrix of the
-    weighted, centered points (S has rank <= n-1), so no D x D matrix is ever built
+    (mean (D,), evals (r,), evecs (D,r)) with S = evecs diag(evals) evecs^T. With n <= D (the top-k matches) from the
+    n x n Gram matrix of the weighted, centered points (S has rank <= n-1), so no D x D matrix is built; with n > D
+    (a whole bank, as agreement.py fits it) from S itself, accumulated over chunks. X streams to device (default its
+    own) in chunks, so it can stay on the CPU. Fits up to 2^27 entries are computed in float64, bigger ones in float32
+    (outputs are float32 unless X is float64)
     '''
-    n=X.shape[0]
+    n,D=X.shape
+    device=X.device if device is None else torch.device(device)
+    out_dtype=torch.float64 if X.dtype==torch.float64 else torch.float32
+    dt=torch.float64 if X.dtype==torch.float64 or min(n,D)*D<=2**27 else torch.float32
     if log_prior is None or w==0:
-        p=torch.full((n,),1/n,dtype=torch.float64,device=X.device)
+        p=torch.full((n,),1/n,dtype=torch.float64,device=device)
     else:
-        p=torch.softmax(w*log_prior.to(X.device).double(),dim=-1)
-    Xd=X.double()
-    mean=p@Xd
-    A=p.sqrt()[:,None]*(Xd-mean)
-    # on the CPU: cuSOLVER fails on some of the cluster's GPUs
-    evals,V=torch.linalg.eigh((A@A.T).cpu())
-    keep=evals>evals.max()*1e-10
-    evals,V=evals[keep].to(X.device),V[:,keep].to(X.device)
-    evecs=(A.T@V)/evals.sqrt()
-    return mean.to(X.dtype),evals.to(X.dtype),evecs.to(X.dtype)
+        p=torch.softmax(w*log_prior.to(device).double(),dim=-1)
+    mean=torch.zeros(D,dtype=torch.float64,device=device)
+    for i in range(0,n,chunk):
+        mean+=p[i:i+chunk]@X[i:i+chunk].to(device,torch.float64)
+    # the weighted, centered rows of chunk i: S = A^T A
+    rows=lambda i:(p[i:i+chunk,None].sqrt()*(X[i:i+chunk].to(device,torch.float64)-mean)).to(dt)
+    # on the CPU: cuSOLVER fails on some of the cluster's GPUs; float64 up to 16k x 16k (8.6GB at D = 32768 in float32)
+    eig_dt=torch.float64 if min(n,D)<=16384 else torch.float32
+    cutoff=1e-10 if eig_dt==torch.float64 else 1e-6
+    if n<=D:
+        A=torch.cat([rows(i) for i in range(0,n,chunk)])
+        evals,V=torch.linalg.eigh((A@A.T).cpu().to(eig_dt))
+        keep=evals>evals.max()*cutoff
+        evals,V=evals[keep].to(device,dt),V[:,keep].to(device,dt)
+        evecs=(A.T@V)/evals.sqrt()
+        del A
+    else:
+        S=torch.zeros(D,D,dtype=dt,device=device)
+        for i in range(0,n,chunk):
+            Ai=rows(i)
+            S.addmm_(Ai.T,Ai)
+        S=S.cpu().to(eig_dt)
+        evals,evecs=torch.linalg.eigh(S)
+        del S
+        keep=evals>evals.max()*cutoff
+        evals,evecs=evals[keep].to(device),evecs[:,keep].to(device)
+    return mean.to(out_dtype),evals.to(out_dtype),evecs.to(out_dtype)
 
 
 def wiener_denoise(z:torch.Tensor,t:float,mean:torch.Tensor,evals:torch.Tensor,evecs:torch.Tensor)->torch.Tensor:
@@ -191,6 +219,82 @@ def wiener_sample(z0:torch.Tensor,stats:tuple,steps:int=10,t_min:float=1e-3)->to
     z=z0
     for t,t_next in zip(ts[:-1],ts[1:]):
         z=z+(t_next-t)*(wiener_denoise(z,t,*stats)-z)/(1-t)
+    return z
+
+
+def wiener_matrix(stats:tuple,t:float)->torch.Tensor:
+    # the Wiener filter's (D,D) matrix S (S + sigma_t^2 I)^-1 at noise level t (what it applies to z/t - mean), on the
+    # stats' device: its sensitivity field, row q being output coordinate q's
+    _,evals,evecs=stats
+    sigma2=((1-t)/t)**2
+    return (evecs*(evals/(evals+sigma2)))@evecs.T
+
+
+def locality_masks(stats:tuple,t:float,tau:float=0.02)->torch.Tensor:
+    '''
+    Lukoianov et al.'s locality masks at noise level t (their eq. 8 and Alg. 1): row q of the Wiener matrix binarized
+    at tau times the row's largest magnitude (0.02 in the paper, 0.005 on MNIST), a (D,D) 0/1 matrix in the stats'
+    dtype, built in place of the Wiener matrix (one D x D buffer: 4GB at D = 32768). Only whether an entry is nonzero
+    matters (their Cor. A.9.1), hence the magnitude. Every coordinate sees itself (one outside the fit's span has an
+    all-zero row). As t -> 1 the masks shrink to the diagonal; at t -> 0 they cover the whole image
+    '''
+    M=wiener_matrix(stats,t).abs_()
+    M.gt_(M.amax(1,keepdim=True)*tau)
+    M.diagonal().fill_(1)
+    return M
+
+
+def locality_denoise(z:torch.Tensor,X:torch.Tensor,t:float,mask:torch.Tensor,log_prior:torch.Tensor=None,
+                     w:float=1.0,chunk:int=2**26)->torch.Tensor:
+    '''
+    Lukoianov et al.'s analytical denoiser (their eq. 8): output coordinate q is the posterior mean of coordinate q of
+    the training images, under a softmax over the distance on q's mask alone
+        x_hat_q = sum_i softmax_i(-sum_j M_qj (z_j - t x_ij)^2 / (2 (1-t)^2) + w log p(i|c)) x_iq
+    with no translations (their masks are per coordinate, of any shape, so no shared patch) and no fixed patch sizes.
+    mask: (D,D) from locality_masks; z: (B,...) with D = the product of the rest; X: (N,...) streamed in chunks (moved
+    to z's device, so it can stay on the CPU); chunk: elements per (B, images, D) block. Costs B N D^2 (a matmul with
+    the mask per image), as their Alg. 1
+    '''
+    B=z.shape[0]
+    zf=z.flatten(1)
+    D,N=zf.shape[1],X.shape[0]
+    assert mask.shape==(D,D),f"mask {tuple(mask.shape)} for {D} coordinates"
+    prior=_prior_logits(log_prior,w,B,N,z.device)
+    per=max(1,chunk//(B*D))
+    m=torch.full((B,D),-math.inf,device=z.device,dtype=zf.dtype)
+    s=torch.zeros(B,D,device=z.device,dtype=zf.dtype)
+    acc=torch.zeros(B,D,device=z.device,dtype=zf.dtype)
+    for i in range(0,N,per):
+        Xc=X[i:i+per].flatten(1).to(z.device,zf.dtype)
+        n=Xc.shape[0]
+        d2=(zf[:,None]-t*Xc[None]).pow_(2)
+        # logits[b,i,q] = -sum_j M[q,j] d2[b,i,j] / 2(1-t)^2 + prior
+        logits=(d2.reshape(B*n,D)@mask.T).reshape(B,n,D).div_(-2*(1-t)**2).add_(prior[:,i:i+n,None])
+        del d2
+        m_new=torch.maximum(m,logits.amax(1))
+        scale=torch.exp(m-m_new)
+        e=logits.sub_(m_new[:,None]).exp_()
+        s=s*scale+e.sum(1)
+        acc=acc*scale+torch.einsum("bnd,nd->bd",e,Xc)
+        m=m_new
+    return (acc/s).reshape(z.shape)
+
+
+@torch.no_grad()
+def locality_sample(z0:torch.Tensor,X:torch.Tensor,stats:tuple,steps:int=10,tau:float=0.02,log_prior:torch.Tensor=None,
+                    w:float=1.0,t_min:float=1e-3,**kwargs)->torch.Tensor:
+    '''
+    machine_sample's Euler trajectory with Lukoianov et al.'s denoiser: at each step the masks of the Wiener filter of
+    stats (wiener_stats of X, or of whatever the masks should come from) at that noise level, then locality_denoise
+    over X. z0: (B,...) noise, the same shape as X's rows
+    '''
+    ts=torch.linspace(t_min,1.0,steps+1).tolist()
+    z=z0
+    for t,t_next in zip(ts[:-1],ts[1:]):
+        mask=locality_masks(stats,t,tau).to(z.dtype)
+        x0=locality_denoise(z,X,t,mask,log_prior,w,**kwargs)
+        del mask
+        z=z+(t_next-t)*(x0-z)/(1-t)
     return z
 
 

@@ -17,6 +17,7 @@ METHODS={
     "real":"real images (ceiling)",
     "retrieval":"retrieval (copies)",
     "wiener":"Wiener (Gaussian fit)",
+    "locality":"Locality (Lukoianov et al.)",
     "kde":"KDE conditional (Binder et al.)",
     "ls":"LS (Kamb & Ganguli)",
     "ls_floor15":"LS, patches ≥15/64",

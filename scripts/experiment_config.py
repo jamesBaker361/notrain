@@ -5,7 +5,8 @@
 #   gen_2_train.py          the text-conditional nets (finetune.py)
 #   gen_3_sample_closed.py  the retrieval baseline, the whole-image CFDM and the pyramid variants
 #   gen_4_sample_nets.py    the trained nets (needs 2)
-#   gen_5_agreement.py      closed-form machines vs the scratch net from the same noise (needs 2)
+#   gen_5_agreement.py      closed-form machines vs the scratch net from the same noise (needs 2), and in a second
+#                           job the Wiener filter and Lukoianov et al.'s denoiser
 #   gen_6_attribution.py    exact attribution and leave-k-out counterfactuals (attribution.py; needs 1 only)
 #   gen_7_summarize.py      summarize.py over each setting's finished runs (run directly, not through sbatch)
 # each prints its jobs: python scripts/gen_<N>_<stage>.py [setting ...] | bash; finished runs are skipped
@@ -74,6 +75,8 @@ SETTINGS={
         # the baselines' patch sizes, as swept as the pyramid's: ls/els with larger schedules (LS_SCHEDULES)
         "ls_schedules":["floor15","x2"],
         "els_schedules":["floor15","x2"],
+        # agreement: Lukoianov et al.'s threshold ablation (their Table 2) around their 0.02, in the setting they ran it
+        "locality_sweep":[0.005,0.01,0.05,0.1],
         # on the held-out captions too: the patch-size curve (7x7 is the unsuffixed runs) and the baselines' schedules
         "t2i_extra":["pyramid","pyramid_anchor","pyramid_p11","pyramid_anchor_p11","pyramid_p21","pyramid_anchor_p21",
                      "pyramid_p31","pyramid_anchor_p31","ls_floor15","ls_x2","els_floor15","els_x2"],
@@ -88,6 +91,8 @@ SETTINGS={
         "cfdm":False,
         # the ls machine over 1000 256px images per step is too slow to sample 2000 images for FID
         "ls":False,
+        # Lukoianov et al.'s masks are D x D: 155GB at 3x256x256 (no wiener or locality rows in agreement either)
+        "locality":False,
         "pyramid":"--coarse_size 16 --patch_size 7 --patch_images 10",
     },
     "celebahq_ldm":{
@@ -155,7 +160,7 @@ SETTINGS["imagenet_pix64"]={
     # pyramid and anchor layout at pix64's 15x15 patches; then 7x7 (unsuffixed) and 11x11, whether its gap to
     # celebahq_pix64 is the patch size, ls with the larger schedules, and els with the doubled one only (two days a
     # run; x2 was celebahq_pix64's best for both)
-    "only":["retrieval","wiener","kde","ls","els","cfdm","pyramid_p15","pyramid_anchor_p15","pyramid","pyramid_anchor",
+    "only":["retrieval","wiener","locality","kde","ls","els","cfdm","pyramid_p15","pyramid_anchor_p15","pyramid","pyramid_anchor",
             "pyramid_p11","pyramid_anchor_p11","ls_floor15","ls_x2","els_x2"],
 }
 # CelebAMask-HQ face-part label maps in the CelebA-HQ banks' row order (masks.py), for the pyramid's --regions;
@@ -175,7 +180,7 @@ t2i_flags="--test_captions 2000 --grid_prompts 8 --w 1 4"
 # the pyramid's headline size), or every size doubled (capped at the whole image); sample.py --ls_patch_fracs
 CELEBA_PATCH_FRACS=[64/64,64/64,45/64,25/64,17/64,17/64,9/64,7/64,5/64,3/64]
 LS_SCHEDULES={"floor15":[max(f,15/64) for f in CELEBA_PATCH_FRACS],"x2":[min(1.0,2*f) for f in CELEBA_PATCH_FRACS]}
-t2i_runs=["retrieval","wiener","kde","ls","els","cfdm","pyramid","pyramid_anchor","pyramid_anchor_r0_tau0.01"]
+t2i_runs=["retrieval","wiener","locality","kde","ls","els","cfdm","pyramid","pyramid_anchor","pyramid_anchor_r0_tau0.01"]
 
 
 def headline(cfg:dict,label:str)->tuple:

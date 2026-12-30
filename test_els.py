@@ -1,7 +1,8 @@
 import torch
 import torch.nn.functional as F
 import pytest
-from els import ideal_denoise,ls_denoise,els_denoise,r2,machine_sample,text_log_prior_from,wiener_stats,wiener_denoise,wiener_sample
+from els import ideal_denoise,ls_denoise,els_denoise,r2,machine_sample,text_log_prior_from,wiener_stats,wiener_denoise,wiener_sample,\
+    wiener_matrix,locality_masks,locality_denoise,locality_sample
 
 
 @pytest.fixture
@@ -129,3 +130,78 @@ def test_wiener_sample_is_gaussian(data):
     coef=(out-mean)@evecs
     assert torch.allclose(coef.mean(0),torch.zeros_like(evals),atol=0.15*evals.max().sqrt().item())
     assert torch.allclose(coef.var(0),evals,rtol=0.2)
+
+
+def test_wiener_stats_full_covariance():
+    # more points than dimensions (a whole bank): the D x D route, against the dense formulas, with chunks
+    g=torch.Generator().manual_seed(2)
+    Xf=torch.randn(40,12,generator=g,dtype=torch.float64)
+    lp=torch.log_softmax(torch.randn(40,generator=g,dtype=torch.float64),dim=-1)
+    mean,evals,evecs=wiener_stats(Xf,lp,w=0.7,chunk=7)
+    p=torch.softmax(0.7*lp,dim=-1)
+    mu=p@Xf
+    S=((Xf-mu).T*p)@(Xf-mu)
+    assert torch.allclose(mean,mu,atol=1e-12)
+    assert torch.allclose((evecs*evals)@evecs.T,S,atol=1e-10)
+    assert evals.shape[0]==12
+
+
+def brute_force_locality(z,X,t,mask,log_prior,w):
+    B,N=z.shape[0],X.shape[0]
+    zf,Xf=z.flatten(1),X.flatten(1)
+    out=torch.empty_like(zf)
+    for b in range(B):
+        for q in range(zf.shape[1]):
+            on=mask[q]>0
+            logits=-(zf[b,on]-t*Xf[:,on]).pow(2).sum(-1)/(2*(1-t)**2)+w*log_prior
+            out[b,q]=torch.softmax(logits,-1)@Xf[:,q]
+    return out.reshape(z.shape)
+
+
+@pytest.mark.parametrize("t",[0.2,0.7])
+@pytest.mark.parametrize("chunk",[2**26,150])
+def test_locality_matches_brute_force(data,t,chunk):
+    # a random mask (with its diagonal); chunk 150: one or two images a step
+    X,z,log_prior,g=data
+    D=X[0].numel()
+    mask=(torch.rand(D,D,generator=g)<0.3).double()
+    mask.diagonal().fill_(1)
+    out=locality_denoise(z,X,t,mask,log_prior,w=1.5,chunk=chunk)
+    assert out.shape==z.shape
+    assert torch.allclose(out,brute_force_locality(z,X,t,mask,log_prior,1.5),atol=1e-10)
+
+
+def test_locality_full_mask_is_ideal(data):
+    # every coordinate compared on the whole image: the exact posterior mean
+    X,z,log_prior,g=data
+    D=X[0].numel()
+    out=locality_denoise(z,X,0.6,torch.ones(D,D,dtype=X.dtype),log_prior,w=2.0)
+    assert torch.allclose(out,ideal_denoise(z,X,0.6,log_prior,w=2.0),atol=1e-10)
+
+
+def test_locality_masks():
+    g=torch.Generator().manual_seed(3)
+    # a full-rank fit (more points than dimensions), with correlated coordinates
+    Xf=torch.randn(200,10,generator=g,dtype=torch.float64)@torch.randn(10,10,generator=g,dtype=torch.float64)
+    stats=wiener_stats(Xf)
+    for t in [0.05,0.5,0.95]:
+        W=wiener_matrix(stats,t).abs()
+        M=locality_masks(stats,t,0.1)
+        expect=(W>0.1*W.amax(1,keepdim=True)).double()
+        expect.diagonal().fill_(1)
+        assert torch.equal(M,expect)
+    # tau 0 keeps every nonzero entry (all of them here); at t -> 1 the filter is the identity, so the mask its diagonal
+    assert torch.equal(locality_masks(stats,0.5,0.0),torch.ones(10,10,dtype=torch.float64))
+    assert torch.equal(locality_masks(stats,1-1e-9,0.02),torch.eye(10,dtype=torch.float64))
+    # a coordinate outside a low-rank fit's span (constant across the points) sees only itself
+    Xc=Xf[:5].clone()
+    Xc[:,3]=1.0
+    M=locality_masks(wiener_stats(Xc),0.5,0.02)
+    assert torch.equal(M[3],torch.eye(10,dtype=torch.float64)[3])
+
+
+def test_locality_sampling_runs_and_is_finite(data):
+    X,z,log_prior,g=data
+    stats=wiener_stats(X.flatten(1),log_prior,w=1.0)
+    out=locality_sample(z,X,stats,steps=10,tau=0.02,log_prior=log_prior,w=1.0)
+    assert out.shape==z.shape and torch.isfinite(out).all()

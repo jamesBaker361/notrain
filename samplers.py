@@ -13,6 +13,9 @@ the closed-form samplers over one bank, shared by sample.py and attribution.py:
                cost grows with every image's every shift), chosen as the pyramid chooses its patch images
     wiener     the linear Gaussian baseline (els.py): the Wiener filter of the mean and covariance of those matches,
                weighted by the w-sharpened prior (w=0: of --wiener_images random bank images)
+    locality   Lukoianov et al.'s analytical denoiser (els.locality_sample): ls's posterior mean per pixel, but each
+               output coordinate compares images only on its own mask, its row of that same Wiener filter binarized at
+               --locality_tau of its largest entry, over the same images (data-driven locality, no fixed patches)
     kde        Binder, Dasgupta & Oberai's closed-form conditional diffusion (cfdm.kde_sample): a kernel density
                estimate of (image, CLIP image embedding) pairs conditioned on the prompt's CLIP text embedding,
                bandwidths --kde_sigma_x and --kde_sigma_y, over the same matches (w=0: the whole bank)
@@ -26,10 +29,10 @@ import torch
 import torch.nn.functional as F
 from cfdm import top_k_subset,sample,median_distance,kde_sample
 from pyramid import pyramid_sizes,downsample_flat,build_pyramid_banks,sample_pyramid,resize,anchor_layout
-from els import machine_sample,patch_schedule_from_fracs,CELEBA_PATCH_FRACS,wiener_stats,wiener_sample
+from els import machine_sample,patch_schedule_from_fracs,CELEBA_PATCH_FRACS,wiener_stats,wiener_sample,locality_sample
 from bank import encode_texts_clip,tokens_path,bank_to_pixels
 
-METHODS=["retrieval","cfdm","pyramid","ls","els","wiener","kde"]
+METHODS=["retrieval","cfdm","pyramid","ls","els","wiener","locality","kde"]
 
 
 def add_sampler_args(parser):
@@ -63,7 +66,9 @@ def add_sampler_args(parser):
     parser.add_argument("--anchor_tau",type=float,default=0.05,help="pyramid --layout anchor: softmax temperature on the neighbors' cosine similarities")
     parser.add_argument("--ls_patch_fracs",type=float,nargs="+",default=None,help="ls: 10 patch sizes from noise to data as fractions of the side, applied at the noise levels of 10-step DDIM on the linear schedule (default: Lukoianov et al.'s CelebA-64 fit)")
     parser.add_argument("--els_images",type=int,default=50,help="els: images supplying patches, the best CLIP matches (w=0: uniformly random ones), as the pyramid's --patch_images")
-    parser.add_argument("--wiener_images",type=int,default=4000,help="wiener at w=0: the Gaussian is fitted to this many random bank images (the whole bank if it has fewer); at w>0 to the top-k matches")
+    parser.add_argument("--wiener_images",type=int,default=4000,help="wiener and locality at w=0: the Gaussian is fitted to this many random bank images (the whole bank if it has fewer), and locality averages over them; at w>0 the top-k matches")
+    parser.add_argument("--locality_tau",type=float,default=0.02,help="locality: a coordinate's mask keeps the entries of its Wiener-filter row above this fraction of the row's largest (Lukoianov et al.: 0.02; 0.005 on MNIST)")
+    parser.add_argument("--locality_chunk",type=int,default=2**26,help="locality: elements per (samples, training images, coordinates) block (memory)")
     parser.add_argument("--kde_sigma_x",type=float,default=0.05,help="kde: the state kernel's bandwidth, on the matches centered and scaled to [-1,1] (samples are a match plus N(0, sigma_x^2) noise there; 0: retrieval)")
     parser.add_argument("--kde_sigma_y",type=float,default=0.1,help="kde: the measurement kernel's bandwidth on unit CLIP embeddings (0.1: CLIP's own temperature, the other methods' prior)")
     parser.add_argument("--kde_sigma_max",type=float,default=80.0,help="kde: sigma(1), the noise level sampling starts from")
@@ -190,8 +195,8 @@ class ClosedForm:
         if args.method in ["ls","els"]:
             self.ls_schedule=patch_schedule_from_fracs(args.ls_patch_fracs or CELEBA_PATCH_FRACS,self.shape[-1])
         self._banks={}
-        # the latest (prompt, w)'s Gaussian fit, for --method wiener
-        self._wiener=(None,None)
+        # the latest (prompt, w)'s Gaussian fit and the images it was fitted to, for --method wiener and locality
+        self._wiener=(None,None,None)
         print(f"median pairwise distance {self.scale:.4f}, sigma {self.sigma:.4f}")
 
     def prior(self,p:int,exclude:torch.Tensor=None)->torch.Tensor:
@@ -277,7 +282,7 @@ class ClosedForm:
                 with --regions); with --layout patches, "layout" is the content attribution
         '''
         args,X=self.args,self.X
-        assert not attribution or args.method not in ["ls","els","wiener","kde"],"the ls, wiener and kde samplers have no exact attribution"
+        assert not attribution or args.method not in ["ls","els","wiener","locality","kde"],"the ls, wiener, locality and kde samplers have no exact attribution"
         if seed is not None:
             self.generator.manual_seed(seed)
         N=X.shape[0]
@@ -329,16 +334,23 @@ class ClosedForm:
             out=machine_sample("els",z0,images,self.ls_schedule,args.steps,els_prior,w)
             return out.flatten(1),prior_mass,{},None
         X_w=X if sub is None else X[sub.to(X.device)]
-        if args.method=="wiener":
+        if args.method in ["wiener","locality"]:
             # one Gaussian per (prompt, w), kept across the FID batches; w=0 is the same for every prompt
             key=(None if w==0 else p,w)
             if self._wiener[0]!=key:
                 fit=X_w
                 if w==0 and N>args.wiener_images:
                     fit=X[torch.randperm(N,generator=torch.Generator().manual_seed(args.seed))[:args.wiener_images].to(X.device)]
-                self._wiener=(key,wiener_stats(fit.to(self.device).float(),log_prior,w))
+                fit=fit.to(self.device).float()
+                self._wiener=(key,wiener_stats(fit,log_prior,w),fit)
+            _,stats,fit=self._wiener
             z0=torch.randn((n,*self.shape),generator=self.generator,device=self.device)
-            return wiener_sample(z0.flatten(1),self._wiener[1],args.steps),prior_mass,{},None
+            if args.method=="wiener":
+                return wiener_sample(z0.flatten(1),stats,args.steps),prior_mass,{},None
+            # the masks come from that Gaussian (the prior-weighted matches' covariance), and the posterior means
+            # are over the same images with the same prior
+            out=locality_sample(z0.flatten(1),fit,stats,args.steps,args.locality_tau,log_prior,w,chunk=args.locality_chunk)
+            return out,prior_mass,{},None
         if args.method=="kde":
             # the measurement kernel: log g_{sigma_y}(y_hat - y_i) = cos / sigma_y^2 + const, and the prior is
             # logit_scale * cos + const, so rescale it (w sharpens it like the other methods' w; w=1 is the KDE's
