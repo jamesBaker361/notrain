@@ -14,8 +14,8 @@ for name in selected_settings():
     if cfg.get("cfdm",True):
         # the Gaussian fit of the same matches (needs them on the GPU together, like the whole-image CFDM)
         runs["wiener"]="--method wiener --top_k 1000 --steps 10"
-        # Lukoianov et al.'s analytical denoiser: the same matches, each coordinate compared on its row of that
-        # Wiener filter binarized (tau 0.02, theirs); a D x D mask per step (4GB at FLUX.2's 32x32x32)
+        # Lukoianov et al.'s analytical denoiser: the same matches, each coordinate compared on its row of the whole
+        # bank's Wiener filter binarized (tau 0.02, theirs); a D x D mask per step (4GB at FLUX.2's 32x32x32)
         runs["locality"]="--method locality --top_k 1000 --steps 10"
         # Binder et al.'s closed-form conditional diffusion (KDE of image / CLIP-embedding pairs), at the default
         # bandwidths and, where cheap enough, a grid over them as they tune theirs (kde_sweep)

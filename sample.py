@@ -14,7 +14,7 @@ each output row is: [top CLIP-retrieved training image | samples...] for one (pr
 --method els: their equivariant local score machine, over the top --els_images matches
 --method wiener: the linear Gaussian baseline, the Wiener filter of the top-k matches' mean and covariance (els.py)
 --method locality: Lukoianov et al.'s analytical denoiser over the top-k matches: each coordinate a posterior mean over
-    them compared on its own mask, that Wiener filter's row binarized at --locality_tau (els.py)
+    them compared on its own mask, its row of the whole bank's Wiener filter binarized at --locality_tau (els.py)
 --method kde: Binder, Dasgupta & Oberai's closed-form conditional diffusion (KDE of image / CLIP-embedding pairs;
     cfdm.kde_sample), bandwidths --kde_sigma_x --kde_sigma_y
 --method pyramid --pyramid_upsample: the ablation without patch levels (the CFDM layout, bicubic-upsampled)

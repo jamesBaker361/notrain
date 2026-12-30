@@ -299,7 +299,9 @@ def setting(name:str)->dict:
     resolution=int(re.search(r"--resolution (\d+)",cfg["embed"]).group(1)) if "--resolution" in cfg["embed"] else 32
     cfg.update({
         "bank":f"banks/{name}.pt",
-        "nets":{k:v for k,v in nets.items() if k in cfg.get("nets",nets)},
+        # "shift" only where a setting lists it (the FLUX.2 ones): elsewhere it was never trained, and agreement.py
+        # failed loading it as an other model
+        "nets":{k:v for k,v in nets.items() if k in cfg.get("nets",["pretrained","ft","scratch"])},
         "size":size,
         "sharp_suffix":"_sharp" if sharpen else "",
         "sharp_flags":f"--unsharp_amount 1.0 --unsharp_radius {1.0 if resolution<=64 else 2.0}" if sharpen else "",
