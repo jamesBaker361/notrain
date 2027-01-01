@@ -44,8 +44,8 @@ METHODS={
     "net_scratch":"net: from scratch",
     "net_shift":"net: from scratch, shifted schedule",
 }
-# the main comparison (the tables' default; --all: the sweeps too)
-MAIN=[m for m in METHODS if m!="real"]
+# the main comparison (the tables' default; --all: the sweeps and the KDE baseline too)
+MAIN=[m for m in METHODS if m not in ("real","kde")]
 # metrics.json's aggregate keys -> column names; which way is better is in the name
 SAMPLE_METRICS={
     "fid":"FID ↓",
