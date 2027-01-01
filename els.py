@@ -156,6 +156,20 @@ def els_denoise(z:torch.Tensor,X:torch.Tensor,t:float,P:int,log_prior:torch.Tens
     return acc/s[:,None]
 
 
+def _eigh_cpu(M:torch.Tensor)->tuple:
+    '''
+    torch.linalg.eigh of a symmetric CPU matrix M (N,N), in ascending order. torch's LAPACK driver (syevd) needs a
+    2N^2+6N+1 workspace, past the int32 range from N = 32767 (MKL: "Parameter 9 was incorrect on entry to SSYTRD",
+    then a segfault: imagenet_flux2's whole-bank fit, D = 32768); there scipy's syevr, whose workspace is O(N).
+    Overwrites M above that size
+    '''
+    if M.shape[0]<=32766:
+        return torch.linalg.eigh(M)
+    import scipy.linalg
+    evals,evecs=scipy.linalg.eigh(M.numpy(),driver="evr",overwrite_a=True,check_finite=False)
+    return torch.from_numpy(evals),torch.from_numpy(evecs)
+
+
 def wiener_stats(X:torch.Tensor,log_prior:torch.Tensor=None,w:float=1.0,device=None,chunk:int=1024)->tuple:
     '''
     the Gaussian fit N(mean, S) of the points X (n,D), each weighted softmax(w * log_prior) (uniform without a prior):
@@ -183,7 +197,7 @@ def wiener_stats(X:torch.Tensor,log_prior:torch.Tensor=None,w:float=1.0,device=N
     cutoff=1e-10 if eig_dt==torch.float64 else 1e-6
     if n<=D:
         A=torch.cat([rows(i) for i in range(0,n,chunk)])
-        evals,V=torch.linalg.eigh((A@A.T).cpu().to(eig_dt))
+        evals,V=_eigh_cpu((A@A.T).cpu().to(eig_dt))
         keep=evals>evals.max()*cutoff
         evals,V=evals[keep].to(device,dt),V[:,keep].to(device,dt)
         evecs=(A.T@V)/evals.sqrt()
@@ -194,7 +208,7 @@ def wiener_stats(X:torch.Tensor,log_prior:torch.Tensor=None,w:float=1.0,device=N
             Ai=rows(i)
             S.addmm_(Ai.T,Ai)
         S=S.cpu().to(eig_dt)
-        evals,evecs=torch.linalg.eigh(S)
+        evals,evecs=_eigh_cpu(S)
         del S
         keep=evals>evals.max()*cutoff
         evals,evecs=evals[keep].to(device),evecs[:,keep].to(device)
